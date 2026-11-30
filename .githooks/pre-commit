@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MAX_BYTES=$((25 * 1024 * 1024))
+SECRET_REGEX='(sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{16}|Bearer [A-Za-z0-9._-]{10,}|-----BEGIN)'
+
+failed=0
+
+while IFS= read -r -d '' file; do
+  base="$(basename "$file")"
+  case "$base" in
+    .env|.env.*|*.pem|*.key)
+      echo "pre-commit: blocked secret/key file: $file" >&2
+      failed=1
+      continue
+      ;;
+  esac
+
+  size="$(git cat-file -s ":0:$file" 2>/dev/null || echo 0)"
+  if [ "$size" -gt "$MAX_BYTES" ]; then
+    echo "pre-commit: blocked file >25MB ($size bytes): $file" >&2
+    failed=1
+  fi
+
+  # Skip self-check on the regex definition inside this hook
+  if [ "$file" = ".githooks/pre-commit" ]; then
+    continue
+  fi
+
+  if git show ":0:$file" | LC_ALL=C grep -qE -I "$SECRET_REGEX"; then
+    echo "pre-commit: blocked potential secret pattern in: $file" >&2
+    failed=1
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=ACM)
+
+if [ "$failed" -ne 0 ]; then
+  echo "pre-commit: commit aborted due to policy violations." >&2
+  exit 1
+fi

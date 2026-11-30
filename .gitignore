@@ -1,0 +1,17 @@
+# Build artifacts & binaries
+bin/
+/ai-control
+*.out
+*.test
+
+# Secrets & keys
+.env
+.env.*
+*.pem
+*.key
+
+# Editor swap & OS files
+*.swp
+*.swo
+*~
+.DS_Store
