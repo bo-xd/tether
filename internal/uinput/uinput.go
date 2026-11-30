@@ -527,7 +527,14 @@ func (d *Device) ClickAt(x, y, screenW, screenH int32, button string) error {
 		settle := 35 + rand.Intn(31) // 35-65 ms aim settle before click
 		time.Sleep(time.Duration(settle) * time.Millisecond)
 	}
-	return d.Click(button)
+	if err := d.Click(button); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		// Give the compositor/app time to process focus before subsequent typing.
+		time.Sleep(45 * time.Millisecond)
+	}
+	return nil
 }
 
 func scaleAbs(v, max int32) int32 {
