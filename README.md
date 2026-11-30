@@ -8,9 +8,10 @@ Built with `CGO_ENABLED=0` using only the Go standard library and native OS/kern
 
 - `run` — Execute commands or shell snippets with timeout, working directory, JSON output, and head+tail truncation (`--full-output` to disable).
 - `hypr` — Hyprland IPC (`workspaces`, `clients`, `activewindow`, `monitors`, `dispatch`, `--verbose` for full fields; supports Hyprland 0.56.2 dispatch syntax).
-- `input` — Virtual keyboard/mouse via `/dev/uinput` (`type`, `key`, `move`, `click`, `scroll`, `--dry-run`).
+- `input` — Virtual keyboard/mouse via `/dev/uinput` (`type`, `key`, `move`, `move-abs`, `click`, `click-at`, `scroll`, `sequence`, `--active-window`, `--expect-window`, `--dry-run`).
 - `cdp` — Chrome DevTools Protocol over raw WebSocket (`version`, `targets`, `navigate`, `eval`, `dom-summary`, `screenshot`, `--verbose`).
-- `mcp` — Policy-enforced stdio JSON-RPC 2.0 MCP server exposing `exec`, `hypr_*`, `input_*` (including batched `input_sequence`), and `cdp_*` tools.
+- `a11y` — Query AT-SPI2 accessibility tree over D-Bus (`--app`, `--role`, `--text`, `--max-depth`, `--max-items`).
+- `mcp` — Policy-enforced stdio JSON-RPC 2.0 MCP server exposing `exec`, `hypr_*`, `input_*` (including batched `input_sequence`), `a11y_tree`, `screen_capture`, `clipboard_*`, and `cdp_*` tools.
 - `tray` — Native D-Bus (`StatusNotifierItem` + `com.canonical.dbusmenu`) system tray, localhost settings WebUI, and `$XDG_RUNTIME_DIR/tether.sock` control daemon.
 
 ## Policy & Configuration
@@ -25,9 +26,11 @@ Runtime permissions and exclusions are stored in `~/.config/tether/config.json` 
 ## Build & Test
 
 ```sh
-make build   # builds static binary at bin/tether
-make test    # runs CGO_ENABLED=0 go test -v ./...
-make vet     # runs CGO_ENABLED=0 go vet ./...
+make build           # builds static binary at bin/tether
+make test            # runs CGO_ENABLED=0 go test -v ./...
+make vet             # runs CGO_ENABLED=0 go vet ./...
+make install         # installs bin/tether to ~/.local/bin/tether
+make install-service # installs contrib/tether-tray.service to ~/.config/systemd/user/
 ```
 
 Or directly with Go:

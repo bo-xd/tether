@@ -182,6 +182,25 @@ func (c *Client) CheckActiveWindowMatches(ctx context.Context, substr string) er
 	return fmt.Errorf("active window %q (%s) does not match expected %q", win.Title, win.Class, substr)
 }
 
+// ActiveWindowOffset returns the (x, y) compositor origin of the currently focused window.
+func (c *Client) ActiveWindowOffset(ctx context.Context) (int32, int32, error) {
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("hypr: active window offset: %w", err)
+	}
+	var win struct {
+		At   [2]int32 `json:"at"`
+		Size [2]int32 `json:"size"`
+	}
+	if err := json.Unmarshal(raw, &win); err != nil {
+		return 0, 0, fmt.Errorf("hypr: decode active window offset: %w", err)
+	}
+	if win.Size[0] <= 0 || win.Size[1] <= 0 {
+		return 0, 0, errors.New("hypr: no active window focused")
+	}
+	return win.At[0], win.At[1], nil
+}
+
 // Dispatch executes a Hyprland dispatcher command, translating legacy dispatchers
 // to Hyprland 0.56.2 Lua expressions when needed.
 func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string) error {
@@ -223,6 +242,24 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		return fmt.Sprintf("hl.dsp.focus({ window = %s })", luaQuote(joined))
 	case "focusmonitor":
 		return fmt.Sprintf("hl.dsp.focus({ monitor = %s })", luaQuote(joined))
+	case "focuscurrentorlast":
+		return "hl.dsp.focus({ last = true })"
+	case "focusurgentorlast":
+		return "hl.dsp.focus({ urgent_or_last = true })"
+	case "movefocus":
+		return fmt.Sprintf("hl.dsp.focus({ direction = %s })", luaQuote(joined))
+	case "swapwindow":
+		return fmt.Sprintf("hl.dsp.window.swap({ direction = %s })", luaQuote(joined))
+	case "moveactive":
+		if dx, dy, ok := parseXYPair(joined); ok {
+			return fmt.Sprintf("hl.dsp.window.move({ x = %d, y = %d })", dx, dy)
+		}
+		return fmt.Sprintf("hl.dsp.window.move({ direction = %s })", luaQuote(joined))
+	case "resizeactive":
+		if dx, dy, ok := parseXYPair(joined); ok {
+			return fmt.Sprintf("hl.dsp.window.resize({ x = %d, y = %d })", dx, dy)
+		}
+		return fmt.Sprintf("hl.dsp.window.resize(%s)", luaQuote(joined))
 	case "killactive":
 		return "hl.dsp.window.close()"
 	case "fullscreen":
@@ -246,6 +283,19 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 
 // luaQuote formats s as a double-quoted Lua string literal, using decimal escapes
 // for control bytes so it is valid across all Lua versions.
+func parseXYPair(s string) (int, int, bool) {
+	fields := strings.Fields(s)
+	if len(fields) != 2 {
+		return 0, 0, false
+	}
+	x, ex := strconv.Atoi(fields[0])
+	y, ey := strconv.Atoi(fields[1])
+	if ex != nil || ey != nil {
+		return 0, 0, false
+	}
+	return x, y, true
+}
+
 func luaQuote(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)

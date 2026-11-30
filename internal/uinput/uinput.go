@@ -591,24 +591,37 @@ func (d *Device) Scroll(delta int32) error {
 
 // SequenceStep represents a single step in a batched input sequence.
 type SequenceStep struct {
-	Action  string `json:"action"` // type, key, move, move_abs, click, click_at, scroll, sleep_ms
-	Text    string `json:"text,omitempty"`
-	Combo   string `json:"combo,omitempty"`
-	DX      int32  `json:"dx,omitempty"`
-	DY      int32  `json:"dy,omitempty"`
-	X       int32  `json:"x,omitempty"`
-	Y       int32  `json:"y,omitempty"`
-	ScreenW int32  `json:"screen_w,omitempty"`
-	ScreenH int32  `json:"screen_h,omitempty"`
-	Button  string `json:"button,omitempty"`
-	Delta   int32  `json:"delta,omitempty"`
-	SleepMs int    `json:"sleep_ms,omitempty"`
+	Action       string `json:"action"` // type, key, move, move_abs, click, click_at, scroll, sleep_ms
+	Text         string `json:"text,omitempty"`
+	Combo        string `json:"combo,omitempty"`
+	DX           int32  `json:"dx,omitempty"`
+	DY           int32  `json:"dy,omitempty"`
+	X            int32  `json:"x,omitempty"`
+	Y            int32  `json:"y,omitempty"`
+	ScreenW      int32  `json:"screen_w,omitempty"`
+	ScreenH      int32  `json:"screen_h,omitempty"`
+	ActiveWindow bool   `json:"active_window,omitempty"`
+	Button       string `json:"button,omitempty"`
+	Delta        int32  `json:"delta,omitempty"`
+	SleepMs      int    `json:"sleep_ms,omitempty"`
 }
 
 // ExecuteSequence runs a sequence of input actions on a single virtual device.
 func (d *Device) ExecuteSequence(steps []SequenceStep) error {
+	return d.ExecuteSequenceWithGuard(steps, nil)
+}
+
+// ExecuteSequenceWithGuard runs a sequence of input actions, invoking checkStep
+// before each non-sleep step and aborting immediately if it returns an error.
+func (d *Device) ExecuteSequenceWithGuard(steps []SequenceStep, checkStep func(i int, s SequenceStep) error) error {
 	for i, s := range steps {
-		switch strings.ToLower(strings.TrimSpace(s.Action)) {
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		if checkStep != nil && act != "sleep_ms" {
+			if err := checkStep(i, s); err != nil {
+				return fmt.Errorf("step %d (%s): %w", i, s.Action, err)
+			}
+		}
+		switch act {
 		case "type":
 			if err := d.TypeText(s.Text); err != nil {
 				return fmt.Errorf("step %d (type): %w", i, err)

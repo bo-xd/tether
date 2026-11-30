@@ -27,15 +27,15 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 | Shell | `exec` (`command`, `args`, `shell`, `dir`, `timeout_ms`, `full_output`) | `tether run [--shell] [--cwd dir] [--full-output] <cmd...>` |
 | Hyprland | `hypr_workspaces`, `hypr_clients`, `hypr_activewindow`, `hypr_monitors`, `hypr_dispatch` (`verbose`) | `tether hypr [--verbose] <workspaces\|clients\|activewindow\|monitors\|dispatch ...>` |
 | Screen | `screen_capture` (`active_window`, `region`, `format`, `quality`, `scale`, `output_path`) | `tether screen [--active-window] [--region "x,y wxh"] [--scale 0.5] [--output out.jpg]` |
-| A11y Tree | `a11y_tree` (`app`, `max_depth`, `max_items`) | `tether a11y [--app substr] [--max-depth 12] [--max-items 80]` |
-| Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_click_at`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
+| A11y Tree | `a11y_tree` (`app`, `role`, `text`, `max_depth`, `max_items`) | `tether a11y [--app substr] [--role substr] [--text substr] [--max-depth 12] [--max-items 80]` |
+| Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_click_at`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--active-window] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
 | Clipboard | `clipboard_get`, `clipboard_set` | `wl-paste` / `wl-copy` |
 | Chrome CDP | `cdp_targets`, `cdp_navigate`, `cdp_eval`, `cdp_dom_summary`, `cdp_screenshot` | `tether cdp [--port 9222] <targets\|navigate\|eval\|dom-summary\|screenshot>` |
 | Tray Daemon | — | `tether tray` (D-Bus SNI + local settings WebUI + `$XDG_RUNTIME_DIR/tether.sock`) |
 
 Notes:
-- `hypr_dispatch`: Accepts Hyprland 0.56.2 Lua expressions (`hl.dsp.focus({ workspace = 2 })`) or translates legacy dispatchers (`exec`, `workspace`, `focuswindow`, `killactive`, `fullscreen`, `togglefloating`, `movetoworkspace`, `cyclenext`).
-- `input_click_at` / `move-abs`: Omit `screen_w`/`screen_h` (or pass `0`) to auto-resolve the multi-monitor desktop bounding box from `hypr_monitors`. Pointer moves follow a cubic deceleration curve; typing uses human-paced cadence with a `wl-copy` + `ctrl+v` fallback for non-ASCII characters.
+- `hypr_dispatch`: Accepts Hyprland 0.56.2 Lua expressions (`hl.dsp.focus({ workspace = 2 })`) or translates legacy dispatchers (`exec`, `workspace`, `focuswindow`, `focusmonitor`, `focuscurrentorlast`, `focusurgentorlast`, `movefocus`, `swapwindow`, `moveactive`, `resizeactive`, `killactive`, `fullscreen`, `togglefloating`, `movetoworkspace`, `cyclenext`).
+- `input_click_at` / `move-abs`: Omit `screen_w`/`screen_h` (or pass `0`) to auto-resolve the multi-monitor desktop bounding box from `hypr_monitors`. Pass `--active-window` / `active_window: true` to interpret `(x, y)` relative to the focused window's `at` origin. Pointer moves follow a cubic deceleration curve; typing uses human-paced cadence with a `wl-copy` + `ctrl+v` fallback for non-ASCII characters. `expect_window` is enforced per step inside `input_sequence`.
 - `cdp_*`: `target_id` is optional and defaults to the first active `page` target (or matches by URL/title substring).
 - `screen_capture` & `cdp_screenshot`: Default to JPEG `quality: 60` to minimize tokens; pass `scale: 0.5` for smaller images.
 - `cdp_dom_summary`: Prefer over `cdp_screenshot` for web pages (returns visible links/buttons/inputs with selectors, viewport `(x, y, w, h)` coordinates, and `chrome_top`).

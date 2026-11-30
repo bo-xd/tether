@@ -20,6 +20,7 @@ import (
 	"tether/internal/policy"
 	"tether/internal/runner"
 	"tether/internal/screen"
+	"tether/internal/tray"
 	"tether/internal/uinput"
 )
 
@@ -417,14 +418,27 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		err = dev.Click(args.Button)
 	case "input_click_at":
 		var args struct {
-			X       int32  `json:"x"`
-			Y       int32  `json:"y"`
-			ScreenW int32  `json:"screen_w"`
-			ScreenH int32  `json:"screen_h"`
-			Button  string `json:"button"`
+			X            int32  `json:"x"`
+			Y            int32  `json:"y"`
+			ScreenW      int32  `json:"screen_w"`
+			ScreenH      int32  `json:"screen_h"`
+			ActiveWindow bool   `json:"active_window"`
+			Button       string `json:"button"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
+		}
+		if !base.DryRun && args.ActiveWindow {
+			hc, errHypr := hypr.NewClient()
+			if errHypr != nil {
+				return errTool(fmt.Errorf("resolve active window offset: %w", errHypr))
+			}
+			ox, oy, errOff := hc.ActiveWindowOffset(ctx)
+			if errOff != nil {
+				return errTool(errOff)
+			}
+			args.X += ox
+			args.Y += oy
 		}
 		if args.ScreenW <= 0 || args.ScreenH <= 0 {
 			hc, errHypr := hypr.NewClient()
@@ -453,12 +467,23 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		err = dev.Scroll(args.Delta)
 	case "input_sequence":
 		var args struct {
-			Steps []uinput.SequenceStep `json:"steps"`
+			Steps        []uinput.SequenceStep `json:"steps"`
+			ActiveWindow bool                  `json:"active_window"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		err = dev.ExecuteSequence(args.Steps)
+		seqReq := tray.InputRequest{
+			Kind:         "sequence",
+			Steps:        args.Steps,
+			ActiveWindow: args.ActiveWindow,
+			ExpectWindow: base.ExpectWindow,
+			DryRun:       base.DryRun,
+		}
+		if errOff := tray.ResolveInputOffsets(ctx, &seqReq); errOff != nil {
+			return errTool(errOff)
+		}
+		err = tray.ExecuteInput(dev, seqReq)
 	}
 
 	if err != nil {
@@ -617,6 +642,8 @@ func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
 func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) toolResult {
 	var args struct {
 		App      string `json:"app"`
+		Role     string `json:"role"`
+		Text     string `json:"text"`
 		MaxDepth int    `json:"max_depth"`
 		MaxItems int    `json:"max_items"`
 	}
@@ -629,6 +656,8 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 	}
 	nodes, err := a11y.QueryTree(ctx, a11y.Options{
 		App:      args.App,
+		Role:     args.Role,
+		Text:     args.Text,
 		MaxDepth: args.MaxDepth,
 		MaxItems: args.MaxItems,
 	})
@@ -795,25 +824,28 @@ func toolDefinitions() []toolDef {
 				"args":       map[string]any{"type": "array", "items": strProp()},
 			}, "dispatcher"),
 		},
-		{Name: "input_type", Description: "Type text", InputSchema: schema(map[string]any{"text": strProp(), "dry_run": boolProp()}, "text")},
-		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "dry_run": boolProp()}, "combo")},
-		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "dry_run": boolProp()}, "dx", "dy")},
-		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "dry_run": boolProp()})},
+		{Name: "input_type", Description: "Type text", InputSchema: schema(map[string]any{"text": strProp(), "delay_ms": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "text")},
+		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "expect_window": strProp(), "dry_run": boolProp()}, "combo")},
+		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "dx", "dy")},
+		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "expect_window": strProp(), "dry_run": boolProp()})},
 		{
 			Name:        "input_click_at",
-			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click (auto-resolves bounds from Hyprland if omitted)",
+			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click (auto-resolves bounds; set active_window=true for window-relative)",
 			InputSchema: schema(map[string]any{
 				"x": intProp(), "y": intProp(), "screen_w": intProp(), "screen_h": intProp(),
+				"active_window": boolProp(), "expect_window": strProp(),
 				"button": strProp(), "dry_run": boolProp(),
 			}, "x", "y"),
 		},
-		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "dry_run": boolProp()}, "delta")},
+		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "delta")},
 		{
 			Name:        "input_sequence",
 			Description: "Run batched input steps",
 			InputSchema: schema(map[string]any{
-				"steps":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"dry_run": boolProp(),
+				"steps":         map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"active_window": boolProp(),
+				"expect_window": strProp(),
+				"dry_run":       boolProp(),
 			}, "steps"),
 		},
 		{
@@ -821,6 +853,8 @@ func toolDefinitions() []toolDef {
 			Description: "Query AT-SPI2 accessibility tree for visible UI elements and screen coordinates",
 			InputSchema: schema(map[string]any{
 				"app":       strProp(),
+				"role":      strProp(),
+				"text":      strProp(),
 				"max_depth": intProp(),
 				"max_items": intProp(),
 			}),

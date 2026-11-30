@@ -207,6 +207,7 @@ type InputRequest struct {
 	Button       string                `json:"button,omitempty"`
 	Delta        int32                 `json:"delta,omitempty"`
 	Steps        []uinput.SequenceStep `json:"steps,omitempty"`
+	ActiveWindow bool                  `json:"active_window,omitempty"`
 	ExpectWindow string                `json:"expect_window,omitempty"`
 	DryRun       bool                  `json:"dry_run,omitempty"`
 }
@@ -412,6 +413,11 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 		}
 	}
 
+	if err := ResolveInputOffsets(ctx, req); err != nil {
+		cs.recordInputAudit(req.Kind, false, err.Error())
+		return ControlResponse{OK: false, Error: err.Error()}
+	}
+
 	if err := ExecuteInput(cs.uinputDev, *req); err != nil {
 		cs.recordInputAudit(req.Kind, false, err.Error())
 		return ControlResponse{OK: false, Error: err.Error()}
@@ -419,6 +425,76 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 
 	cs.recordInputAudit(req.Kind, true, "")
 	return ControlResponse{OK: true}
+}
+
+// ResolveInputOffsets applies active-window origin offsets and auto-resolves
+// multi-monitor desktop bounds for move-abs, click-at, and sequence steps.
+func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
+	if req == nil || req.DryRun {
+		return nil
+	}
+	needWin := req.ActiveWindow
+	needBounds := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ScreenW <= 0 || req.ScreenH <= 0)
+	for _, s := range req.Steps {
+		if s.Action == "move_abs" || s.Action == "click_at" {
+			if s.ActiveWindow {
+				needWin = true
+			}
+			if s.ScreenW <= 0 || s.ScreenH <= 0 {
+				needBounds = true
+			}
+		}
+	}
+	if !needWin && !needBounds {
+		return nil
+	}
+	hc, err := hypr.NewClient()
+	if err != nil {
+		return err
+	}
+	var ox, oy int32
+	if needWin {
+		ox, oy, err = hc.ActiveWindowOffset(ctx)
+		if err != nil {
+			return err
+		}
+		if req.ActiveWindow && (req.Kind == "move-abs" || req.Kind == "click-at") {
+			req.X += ox
+			req.Y += oy
+		}
+	}
+	var bw, bh int32
+	if needBounds {
+		bw, bh, err = hc.DesktopBounds(ctx)
+		if err != nil {
+			return err
+		}
+		if req.Kind == "move-abs" || req.Kind == "click-at" {
+			if req.ScreenW <= 0 {
+				req.ScreenW = bw
+			}
+			if req.ScreenH <= 0 {
+				req.ScreenH = bh
+			}
+		}
+	}
+	for i := range req.Steps {
+		s := &req.Steps[i]
+		if s.Action != "move_abs" && s.Action != "click_at" {
+			continue
+		}
+		if req.ActiveWindow || s.ActiveWindow {
+			s.X += ox
+			s.Y += oy
+		}
+		if s.ScreenW <= 0 {
+			s.ScreenW = bw
+		}
+		if s.ScreenH <= 0 {
+			s.ScreenH = bh
+		}
+	}
+	return nil
 }
 
 // ExecuteInput runs an InputRequest against an open uinput.Device.
@@ -450,6 +526,15 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 	case "scroll":
 		return dev.Scroll(req.Delta)
 	case "sequence":
+		if !req.DryRun && req.ExpectWindow != "" {
+			return dev.ExecuteSequenceWithGuard(req.Steps, func(_ int, _ uinput.SequenceStep) error {
+				hc, err := hypr.NewClient()
+				if err != nil {
+					return err
+				}
+				return hc.CheckActiveWindowMatches(context.Background(), req.ExpectWindow)
+			})
+		}
 		return dev.ExecuteSequence(req.Steps)
 	default:
 		return fmt.Errorf("input: unknown action %q", req.Kind)

@@ -109,6 +109,8 @@ func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 	fs := flag.NewFlagSet("a11y", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	app := fs.String("app", "", "filter by application name substring")
+	role := fs.String("role", "", "filter by accessible role substring (e.g. button, entry)")
+	text := fs.String("text", "", "filter by accessible name/text substring")
 	maxDepth := fs.Int("max-depth", 12, "maximum tree depth")
 	maxItems := fs.Int("max-items", 80, "maximum elements to return")
 	if err := fs.Parse(args); err != nil {
@@ -122,6 +124,8 @@ func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 	}
 	nodes, err := a11y.QueryTree(ctx, a11y.Options{
 		App:      *app,
+		Role:     *role,
+		Text:     *text,
 		MaxDepth: *maxDepth,
 		MaxItems: *maxItems,
 	})
@@ -277,6 +281,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
 	delayMs := fs.Int("delay-ms", -1, "inter-key delay in ms for type (-1 uses human-paced default)")
 	expectWindow := fs.String("expect-window", "", "abort unless active window class/title contains this substring")
+	activeWin := fs.Bool("active-window", false, "interpret move-abs/click-at coordinates relative to active window")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -286,7 +291,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 		return 2
 	}
 
-	req := tray.InputRequest{Kind: rest[0], ExpectWindow: *expectWindow}
+	req := tray.InputRequest{Kind: rest[0], ExpectWindow: *expectWindow, ActiveWindow: *activeWin, DryRun: *dryRun}
 	switch rest[0] {
 	case "type":
 		if len(rest) < 2 {
@@ -487,6 +492,11 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 				dev.SetCursorPos(cx, cy)
 			}
 		}
+	}
+
+	if err := tray.ResolveInputOffsets(ctx, &req); err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
 	}
 
 	if err := tray.ExecuteInput(dev, req); err != nil {

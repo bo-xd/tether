@@ -19,3 +19,18 @@ func TestIsInterestingNode(t *testing.T) {
 		t.Fatal("expected named heading to be included")
 	}
 }
+
+func TestMatchesFilters(t *testing.T) {
+	if !matchesFilters("push button", "Analyze me", Options{}) {
+		t.Fatal("empty filters should match")
+	}
+	if !matchesFilters("push button", "Analyze me", Options{Role: "button", Text: "analyze"}) {
+		t.Fatal("case-insensitive role/text substring should match")
+	}
+	if matchesFilters("entry", "Email", Options{Role: "button"}) {
+		t.Fatal("mismatched role should not match")
+	}
+	if matchesFilters("push button", "Submit", Options{Text: "cancel"}) {
+		t.Fatal("mismatched text should not match")
+	}
+}

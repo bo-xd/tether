@@ -24,6 +24,8 @@ type Node struct {
 // Options configures AT-SPI2 tree traversal.
 type Options struct {
 	App      string
+	Role     string
+	Text     string
 	MaxDepth int
 	MaxItems int
 }
@@ -54,6 +56,20 @@ var interactiveRoles = map[string]bool{
 	"page tab":      true,
 	"slider":        true,
 	"spin button":   true,
+}
+
+func matchesFilters(role, name string, opts Options) bool {
+	if r := strings.TrimSpace(opts.Role); r != "" {
+		if !strings.Contains(strings.ToLower(role), strings.ToLower(r)) {
+			return false
+		}
+	}
+	if t := strings.TrimSpace(opts.Text); t != "" {
+		if !strings.Contains(strings.ToLower(name), strings.ToLower(t)) {
+			return false
+		}
+	}
+	return true
 }
 
 func isInterestingNode(role, name string, w, h int32) bool {
@@ -131,7 +147,7 @@ func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref acces
 	role := getRoleName(bus, ref.Dest, ref.Path)
 	name := getName(bus, ref.Dest, ref.Path)
 	if rect, ok := getExtents(bus, ref.Dest, ref.Path); ok {
-		if depth > 0 && isInterestingNode(role, name, rect.W, rect.H) {
+		if depth > 0 && isInterestingNode(role, name, rect.W, rect.H) && matchesFilters(role, name, opts) {
 			trimmed := strings.TrimSpace(name)
 			if len(trimmed) > 80 {
 				trimmed = trimmed[:80]

@@ -1,6 +1,8 @@
 package uinput
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -141,6 +143,34 @@ func TestMoveAbsAndClickAtDryRun(t *testing.T) {
 	// Each move_abs emits >= 36 events, plus 4 click events.
 	if len(dev.Events) < 76 {
 		t.Fatalf("expected >= 76 events, got %d", len(dev.Events))
+	}
+}
+
+func TestExecuteSequenceWithGuardAbortsMidBatch(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-guard", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	steps := []SequenceStep{
+		{Action: "type", Text: "a"},
+		{Action: "sleep_ms", SleepMs: 10},
+		{Action: "type", Text: "b"},
+		{Action: "type", Text: "c"},
+	}
+	err = dev.ExecuteSequenceWithGuard(steps, func(i int, s SequenceStep) error {
+		if i == 2 {
+			return fmt.Errorf("focus lost")
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "step 2") {
+		t.Fatalf("expected step 2 abort error, got %v", err)
+	}
+	// Only step 0 ('a' = 4 events) should have been recorded.
+	if len(dev.Events) != 4 {
+		t.Fatalf("expected 4 events before abort, got %d", len(dev.Events))
 	}
 }
 

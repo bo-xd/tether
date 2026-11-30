@@ -110,6 +110,13 @@ func TestTranslateDispatcher(t *testing.T) {
 		{"movetoworkspace", []string{"4"}, "hl.dsp.window.move({ workspace = 4 })"},
 		{"cyclenext", nil, "hl.dsp.window.cycle_next()"},
 		{"focuswindow", []string{"address:0x55a1b2c3"}, `hl.dsp.focus({ window = "address:0x55a1b2c3" })`},
+		{"focusmonitor", []string{"DP-1"}, `hl.dsp.focus({ monitor = "DP-1" })`},
+		{"focuscurrentorlast", nil, "hl.dsp.focus({ last = true })"},
+		{"focusurgentorlast", nil, "hl.dsp.focus({ urgent_or_last = true })"},
+		{"movefocus", []string{"r"}, `hl.dsp.focus({ direction = "r" })`},
+		{"swapwindow", []string{"l"}, `hl.dsp.window.swap({ direction = "l" })`},
+		{"moveactive", []string{"10", "-20"}, "hl.dsp.window.move({ x = 10, y = -20 })"},
+		{"resizeactive", []string{"40", "20"}, "hl.dsp.window.resize({ x = 40, y = 20 })"},
 		{"focuswindow", []string{`title:foo "bar"\baz`}, `hl.dsp.focus({ window = "title:foo \"bar\"\\baz" })`},
 		{"exec", []string{"printf '\x01\n'"}, `hl.dsp.exec_cmd("printf '\001\n'")`},
 	}
