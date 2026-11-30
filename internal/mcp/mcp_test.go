@@ -4,54 +4,79 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"ai-control/internal/policy"
 )
 
-func TestMCPRoundTrip(t *testing.T) {
+func TestMCPRoundTripAndPolicy(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"command":"echo","args":["mcp_ok"]}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"input_type","arguments":{"text":"ab","dry_run":true}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"command":"sudo rm -rf /"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"input_sequence","arguments":{"steps":[{"action":"type","text":"ab"},{"action":"click","button":"left"}],"dry_run":true}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	srv := NewServer()
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = "" // disable socket in unit test
 	if err := srv.Serve(context.Background(), strings.NewReader(input), &out); err != nil {
 		t.Fatalf("Serve failed: %v", err)
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("expected 5 responses (notification skipped), got %d:\n%s", len(lines), out.String())
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 responses, got %d:\n%s", len(lines), out.String())
 	}
 
-	// Verify initialize response
 	var initResp rpcResponse
 	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil || initResp.Error != nil {
 		t.Fatalf("initialize error: %v, %s", err, lines[0])
 	}
-
-	// Verify tools/list contains exec and cdp_eval
-	if !strings.Contains(lines[1], `"exec"`) || !strings.Contains(lines[1], `"cdp_eval"`) {
-		t.Fatalf("tools/list missing expected tools: %s", lines[1])
+	if !strings.Contains(lines[1], `"input_sequence"`) || !strings.Contains(lines[1], `"cdp_dom_summary"`) {
+		t.Fatalf("tools/list missing new tools: %s", lines[1])
 	}
-
-	// Verify exec output
 	if !strings.Contains(lines[2], "mcp_ok") {
-		t.Fatalf("exec tool output missing mcp_ok: %s", lines[2])
+		t.Fatalf("exec output missing mcp_ok: %s", lines[2])
+	}
+	if !strings.Contains(lines[3], `"isError":true`) || !strings.Contains(lines[3], "policy denied") {
+		t.Fatalf("expected policy denial for sudo rm -rf: %s", lines[3])
+	}
+	if !strings.Contains(lines[4], `\"dry_run\":true`) || !strings.Contains(lines[4], `\"events\":12`) {
+		t.Fatalf("input_sequence dry_run unexpected: %s", lines[4])
+	}
+	if !strings.Contains(lines[5], `"isError":true`) {
+		t.Fatalf("expected isError:true for unknown tool: %s", lines[5])
+	}
+}
+
+func TestMCPPausedPolicy(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := pm.Update(func(c *policy.Config) { c.Paused = true }); err != nil {
+		t.Fatalf("Update: %v", err)
 	}
 
-	// Verify input_type dry_run
-	if !strings.Contains(lines[3], `\"dry_run\":true`) {
-		t.Fatalf("input_type dry_run output unexpected: %s", lines[3])
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+	var out bytes.Buffer
+	in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"input_type","arguments":{"text":"hi","dry_run":true}}}` + "\n"
+	if err := srv.Serve(context.Background(), strings.NewReader(in), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
 	}
-
-	// Verify unknown tool sets isError:true
-	if !strings.Contains(lines[4], `"isError":true`) {
-		t.Fatalf("expected isError:true for unknown tool: %s", lines[4])
+	if !strings.Contains(out.String(), "paused") || !strings.Contains(out.String(), `"isError":true`) {
+		t.Fatalf("expected paused denial, got %s", out.String())
 	}
 }

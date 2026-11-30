@@ -326,3 +326,50 @@ func (d *Device) Scroll(delta int32) error {
 	}
 	return d.sync()
 }
+
+// SequenceStep represents a single step in a batched input sequence.
+type SequenceStep struct {
+	Action  string `json:"action"` // type, key, move, click, scroll, sleep_ms
+	Text    string `json:"text,omitempty"`
+	Combo   string `json:"combo,omitempty"`
+	DX      int32  `json:"dx,omitempty"`
+	DY      int32  `json:"dy,omitempty"`
+	Button  string `json:"button,omitempty"`
+	Delta   int32  `json:"delta,omitempty"`
+	SleepMs int    `json:"sleep_ms,omitempty"`
+}
+
+// ExecuteSequence runs a sequence of input actions on a single virtual device.
+func (d *Device) ExecuteSequence(steps []SequenceStep) error {
+	for i, s := range steps {
+		switch strings.ToLower(strings.TrimSpace(s.Action)) {
+		case "type":
+			if err := d.TypeText(s.Text); err != nil {
+				return fmt.Errorf("step %d (type): %w", i, err)
+			}
+		case "key":
+			if err := d.KeyCombo(s.Combo); err != nil {
+				return fmt.Errorf("step %d (key): %w", i, err)
+			}
+		case "move":
+			if err := d.MoveRel(s.DX, s.DY); err != nil {
+				return fmt.Errorf("step %d (move): %w", i, err)
+			}
+		case "click":
+			if err := d.Click(s.Button); err != nil {
+				return fmt.Errorf("step %d (click): %w", i, err)
+			}
+		case "scroll":
+			if err := d.Scroll(s.Delta); err != nil {
+				return fmt.Errorf("step %d (scroll): %w", i, err)
+			}
+		case "sleep_ms":
+			if !d.DryRun && s.SleepMs > 0 {
+				time.Sleep(time.Duration(s.SleepMs) * time.Millisecond)
+			}
+		default:
+			return fmt.Errorf("step %d: unknown action %q", i, s.Action)
+		}
+	}
+	return nil
+}

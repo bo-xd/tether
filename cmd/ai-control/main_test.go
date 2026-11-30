@@ -3,15 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"ai-control/internal/policy"
 )
 
-func TestCLIBasics(t *testing.T) {
+func TestCLIBasicsAndPolicy(t *testing.T) {
 	ctx := context.Background()
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
 
 	var out, errBuf bytes.Buffer
-	if code := runCLI(ctx, []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+	if code := runCLI(ctx, pm, []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("version exit %d: %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "ai-control "+Version) {
@@ -20,7 +27,16 @@ func TestCLIBasics(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI(ctx, []string{"run", "echo", "cli_ok"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+	if code := runCLI(ctx, pm, []string{"help"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("help exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "tray") {
+		t.Fatalf("help output missing tray subcommand: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, pm, []string{"run", "echo", "cli_ok"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("run exit %d: %s", code, errBuf.String())
 	}
 	if strings.TrimSpace(out.String()) != "cli_ok" {
@@ -29,7 +45,13 @@ func TestCLIBasics(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	if code := runCLI(ctx, []string{"input", "--dry-run", "type", "abc"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+	if code := runCLI(ctx, pm, []string{"run", "sudo", "rm", "-rf", "/"}, strings.NewReader(""), &out, &errBuf); code == 0 {
+		t.Fatal("expected policy denial for sudo rm -rf /")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, pm, []string{"input", "--dry-run", "type", "abc"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("input dry-run exit %d: %s", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), "dry-run:") {

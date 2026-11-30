@@ -16,21 +16,29 @@ import (
 	"ai-control/internal/cdp"
 	"ai-control/internal/hypr"
 	"ai-control/internal/mcp"
+	"ai-control/internal/policy"
 	"ai-control/internal/runner"
+	"ai-control/internal/tray"
 	"ai-control/internal/uinput"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code := runCLI(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	pm, err := policy.LoadOrCreate("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policy init error: %v\n", err)
+		os.Exit(1)
+	}
+
+	code := runCLI(ctx, pm, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
 	os.Exit(code)
 }
 
-func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stdout)
 		return 0
@@ -44,17 +52,23 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		fmt.Fprintf(stdout, "ai-control %s\n", Version)
 		return 0
 	case "run":
-		return cmdRun(ctx, args[1:], stdout, stderr)
+		return cmdRun(ctx, pm, args[1:], stdout, stderr)
 	case "hypr":
-		return cmdHypr(ctx, args[1:], stdout, stderr)
+		return cmdHypr(ctx, pm, args[1:], stdout, stderr)
 	case "input":
-		return cmdInput(args[1:], stdout, stderr)
+		return cmdInput(ctx, pm, args[1:], stdout, stderr)
 	case "cdp":
-		return cmdCDP(ctx, args[1:], stdout, stderr)
+		return cmdCDP(ctx, pm, args[1:], stdout, stderr)
 	case "mcp":
-		srv := mcp.NewServer()
+		srv := mcp.NewServerWithPolicy(pm)
 		if err := srv.Serve(ctx, stdin, stdout); err != nil {
 			fmt.Fprintf(stderr, "mcp error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "tray":
+		if err := tray.Run(ctx); err != nil && err != context.Canceled {
+			fmt.Fprintf(stderr, "tray error: %v\n", err)
 			return 1
 		}
 		return 0
@@ -72,23 +86,25 @@ Usage:
   ai-control <command> [options] [args]
 
 Commands:
-  run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell)
-  hypr    Hyprland IPC (workspaces, clients, activewindow, monitors, dispatch <args...>)
+  run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell, --full-output)
+  hypr    Hyprland IPC (--verbose, workspaces, clients, activewindow, monitors, dispatch <args...>)
   input   Virtual keyboard/mouse via /dev/uinput (--dry-run, type, key, move, click, scroll)
-  cdp     Chrome DevTools Protocol (--port 9222, version, targets, navigate, eval, screenshot)
-  mcp     Start stdio JSON-RPC 2.0 MCP server
+  cdp     Chrome DevTools Protocol (--port 9222, --verbose, version, targets, navigate, eval, dom-summary, screenshot)
+  mcp     Start stdio JSON-RPC 2.0 MCP server (policy-enforced)
+  tray    Start system tray + local settings WebUI + control socket daemon
   version Print version
   help    Show this help
 `)
 }
 
-func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func cmdRun(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	timeout := fs.Duration("timeout", runner.DefaultTimeout, "command timeout")
 	cwd := fs.String("cwd", "", "working directory")
 	shell := fs.Bool("shell", false, "run via /bin/sh -c")
 	asJSON := fs.Bool("json", false, "output JSON")
+	fullOutput := fs.Bool("full-output", false, "disable head+tail output truncation")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -98,15 +114,29 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	fullCmd := strings.Join(rest, " ")
+	if pm != nil {
+		if err := pm.CheckExec(fullCmd, *cwd); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+	}
+
 	req := runner.Request{
-		Command: rest[0],
-		Args:    rest[1:],
-		Shell:   *shell,
-		Dir:     *cwd,
-		Timeout: *timeout,
+		Command:    rest[0],
+		Args:       rest[1:],
+		Shell:      *shell,
+		Dir:        *cwd,
+		Timeout:    *timeout,
+		FullOutput: *fullOutput,
+	}
+	if pm != nil {
+		cfg := pm.Config()
+		req.MaxBytes = cfg.MaxOutputBytes
+		req.MaxLines = cfg.MaxOutputLines
 	}
 	if *shell && len(rest) > 1 {
-		req.Command = strings.Join(rest, " ")
+		req.Command = fullCmd
 		req.Args = nil
 	}
 
@@ -131,8 +161,15 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return res.ExitCode
 }
 
-func cmdHypr(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
+func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("hypr", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	verbose := fs.Bool("verbose", false, "return raw uncompacted Hyprland JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
 		fmt.Fprintln(stderr, "hypr: missing subcommand (workspaces|clients|activewindow|monitors|dispatch)")
 		return 2
 	}
@@ -141,33 +178,60 @@ func cmdHypr(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
-	switch args[0] {
+	switch rest[0] {
 	case "workspaces", "clients", "activewindow", "monitors":
-		raw, err := c.QueryJSON(ctx, args[0])
+		if pm != nil {
+			if err := pm.CheckHypr(rest[0], false); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
+		raw, err := c.QueryCompact(ctx, rest[0], *verbose)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
 		}
+		if pm != nil && rest[0] == "clients" {
+			if filtered, fErr := pm.FilterClients(raw); fErr == nil {
+				raw = filtered
+			}
+		}
+		if pm != nil && rest[0] == "activewindow" {
+			var win struct {
+				Class string `json:"class"`
+				Title string `json:"title"`
+			}
+			if json.Unmarshal(raw, &win) == nil && pm.IsWindowDenied(win.Class, win.Title) {
+				fmt.Fprintf(stderr, "policy denied (hypr): active window %q is restricted\n", win.Class)
+				return 1
+			}
+		}
 		fmt.Fprintf(stdout, "%s\n", raw)
 		return 0
 	case "dispatch":
-		if len(args) < 2 {
+		if len(rest) < 2 {
 			fmt.Fprintln(stderr, "hypr dispatch: missing dispatcher")
 			return 2
 		}
-		if err := c.Dispatch(ctx, args[1], args[2:]...); err != nil {
+		if pm != nil {
+			if err := pm.CheckHypr("dispatch "+rest[1], true); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
+		if err := c.Dispatch(ctx, rest[1], rest[2:]...); err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
 		}
 		fmt.Fprintln(stdout, "ok")
 		return 0
 	default:
-		fmt.Fprintf(stderr, "hypr: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "hypr: unknown subcommand %q\n", rest[0])
 		return 2
 	}
 }
 
-func cmdInput(args []string, stdout, stderr io.Writer) int {
+func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("input", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
@@ -178,6 +242,17 @@ func cmdInput(args []string, stdout, stderr io.Writer) int {
 	if len(rest) == 0 {
 		fmt.Fprintln(stderr, "input: missing action (type|key|move|click|scroll)")
 		return 2
+	}
+
+	if pm != nil {
+		if err := pm.CheckUinput(rest[0]); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+		if err := checkActiveWindowCLI(ctx, pm); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
 	}
 
 	dev, err := uinput.OpenVirtualDevice("ai-control-cli", *dryRun)
@@ -246,22 +321,29 @@ func cmdInput(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func cmdCDP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cdp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	port := fs.Int("port", 9222, "Chrome remote debugging port")
+	verbose := fs.Bool("verbose", false, "include non-page targets")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		fmt.Fprintln(stderr, "cdp: missing subcommand (version|targets|navigate|eval|screenshot)")
+		fmt.Fprintln(stderr, "cdp: missing subcommand (version|targets|navigate|eval|dom-summary|screenshot)")
 		return 2
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", *port)
 
 	switch rest[0] {
 	case "version":
+		if pm != nil {
+			if err := pm.CheckCDP("version", "", false); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
 		ver, err := cdp.VersionInfo(ctx, baseURL)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
@@ -270,18 +352,40 @@ func cmdCDP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\n", ver)
 		return 0
 	case "targets":
-		targets, err := cdp.ListTargets(ctx, baseURL)
+		if pm != nil {
+			if err := pm.CheckCDP("targets", "", false); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
+		targets, err := cdp.ListTargetsFiltered(ctx, baseURL, *verbose)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
 		}
 		_ = json.NewEncoder(stdout).Encode(targets)
 		return 0
-	case "navigate", "eval", "screenshot":
+	case "navigate", "eval", "dom-summary", "screenshot":
 		if len(rest) < 2 {
 			fmt.Fprintf(stderr, "cdp %s: missing target id\n", rest[0])
 			return 2
 		}
+		isMut := rest[0] == "navigate" || rest[0] == "eval"
+		targetURL := ""
+		if rest[0] == "navigate" && len(rest) >= 3 {
+			targetURL = rest[2]
+		}
+		if pm != nil {
+			if err := pm.CheckCDP(rest[0], targetURL, isMut); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			if err := checkActiveWindowCLI(ctx, pm); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
+
 		targets, err := cdp.ListTargets(ctx, baseURL)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
@@ -328,12 +432,23 @@ func cmdCDP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			fmt.Fprintf(stdout, "%s\n", res)
+		case "dom-summary":
+			res, err := conn.DOMSummary(ctx)
+			if err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "%s\n", res)
 		case "screenshot":
 			if len(rest) < 3 {
 				fmt.Fprintln(stderr, "cdp screenshot: missing output path")
 				return 2
 			}
-			b64, err := conn.Screenshot(ctx)
+			format := "jpeg"
+			if strings.HasSuffix(strings.ToLower(rest[2]), ".png") {
+				format = "png"
+			}
+			b64, err := conn.CaptureScreenshot(ctx, &cdp.ScreenshotOptions{Format: format, Quality: 60})
 			if err != nil {
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
@@ -354,4 +469,23 @@ func cmdCDP(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "cdp: unknown subcommand %q\n", rest[0])
 		return 2
 	}
+}
+
+func checkActiveWindowCLI(ctx context.Context, pm *policy.Manager) error {
+	c, err := hypr.NewClient()
+	if err != nil {
+		return nil
+	}
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return nil
+	}
+	var win struct {
+		Class string `json:"class"`
+		Title string `json:"title"`
+	}
+	if json.Unmarshal(raw, &win) == nil && pm.IsWindowDenied(win.Class, win.Title) {
+		return fmt.Errorf("policy denied: active window %q is restricted", win.Class)
+	}
+	return nil
 }

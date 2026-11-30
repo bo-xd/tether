@@ -66,3 +66,44 @@ func TestRunTimeout(t *testing.T) {
 		t.Fatal("expected TimedOut=true")
 	}
 }
+
+func TestTruncateHeadTail(t *testing.T) {
+	// Line truncation
+	var lines []string
+	for i := 0; i < 20; i++ {
+		lines = append(lines, "line")
+	}
+	in := strings.Join(lines, "\n")
+	out := TruncateHeadTail(in, 4096, 6)
+	if !strings.Contains(out, "... [truncated ") {
+		t.Fatalf("expected line truncation marker, got %q", out)
+	}
+
+	// Byte truncation via Run
+	res, err := Run(context.Background(), Request{
+		Command:  "printf 'A%.0s' {1..200}",
+		Shell:    true,
+		MaxBytes: 40,
+		MaxLines: 100,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "... [truncated 160 bytes]") {
+		t.Fatalf("expected byte truncation marker, got %q", res.Stdout)
+	}
+
+	// FullOutput bypasses truncation
+	full, err := Run(context.Background(), Request{
+		Command:    "printf 'B%.0s' {1..200}",
+		Shell:      true,
+		MaxBytes:   40,
+		FullOutput: true,
+	})
+	if err != nil {
+		t.Fatalf("Run FullOutput failed: %v", err)
+	}
+	if strings.Contains(full.Stdout, "truncated") || len(full.Stdout) != 200 {
+		t.Fatalf("expected full 200 bytes, got len=%d", len(full.Stdout))
+	}
+}

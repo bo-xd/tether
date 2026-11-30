@@ -38,6 +38,29 @@ func ListTargets(ctx context.Context, baseURL string) ([]Target, error) {
 	return targets, nil
 }
 
+// ListTargetsFiltered fetches /json/list and, unless verbose is true, keeps only page targets.
+func ListTargetsFiltered(ctx context.Context, baseURL string, verbose bool) ([]Target, error) {
+	targets, err := ListTargets(ctx, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	return FilterTargets(targets, verbose), nil
+}
+
+// FilterTargets filters targets to page targets unless verbose is true.
+func FilterTargets(targets []Target, verbose bool) []Target {
+	if verbose {
+		return targets
+	}
+	out := make([]Target, 0, len(targets))
+	for _, t := range targets {
+		if t.Type == "page" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func httpGetJSON(ctx context.Context, endpoint string) (json.RawMessage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -188,9 +211,56 @@ func (c *Conn) Evaluate(ctx context.Context, expr string) (json.RawMessage, erro
 	})
 }
 
-// Screenshot captures a PNG screenshot via Page.captureScreenshot (returns base64 data).
-func (c *Conn) Screenshot(ctx context.Context) (string, error) {
-	raw, err := c.Call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
+// ViewportClip defines a region and scale for Page.captureScreenshot.
+type ViewportClip struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+	Scale  float64 `json:"scale"`
+}
+
+// ScreenshotOptions configures Page.captureScreenshot.
+type ScreenshotOptions struct {
+	Format  string        `json:"format,omitempty"`
+	Quality int           `json:"quality,omitempty"`
+	Clip    *ViewportClip `json:"clip,omitempty"`
+	Scale   float64       `json:"scale,omitempty"`
+}
+
+// CaptureScreenshot captures a screenshot (defaulting to JPEG quality 60) and returns base64 data.
+func (c *Conn) CaptureScreenshot(ctx context.Context, opts *ScreenshotOptions) (string, error) {
+	format := "jpeg"
+	quality := 60
+	params := map[string]any{}
+
+	if opts != nil {
+		if opts.Format != "" {
+			format = opts.Format
+		}
+		if opts.Quality > 0 {
+			quality = opts.Quality
+		}
+		if opts.Clip != nil {
+			clip := *opts.Clip
+			if clip.Scale <= 0 && opts.Scale > 0 {
+				clip.Scale = opts.Scale
+			}
+			if clip.Scale <= 0 {
+				clip.Scale = 1
+			}
+			params["clip"] = clip
+		} else if opts.Scale > 0 && opts.Scale != 1 {
+			params["clip"] = ViewportClip{X: 0, Y: 0, Width: 1920, Height: 1080, Scale: opts.Scale}
+		}
+	}
+
+	params["format"] = format
+	if format == "jpeg" || format == "webp" {
+		params["quality"] = quality
+	}
+
+	raw, err := c.Call(ctx, "Page.captureScreenshot", params)
 	if err != nil {
 		return "", err
 	}
@@ -201,6 +271,37 @@ func (c *Conn) Screenshot(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return out.Data, nil
+}
+
+// Screenshot captures a default JPEG screenshot via CaptureScreenshot (returns base64 data).
+func (c *Conn) Screenshot(ctx context.Context) (string, error) {
+	return c.CaptureScreenshot(ctx, nil)
+}
+
+const domSummaryJS = `(() => {
+  const els = document.querySelectorAll('a,button,input,select,textarea,[role="button"]');
+  const out = [];
+  for (const el of els) {
+    if (out.length >= 80) break;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none') continue;
+    let sel = el.tagName.toLowerCase();
+    if (el.id) sel += '#' + el.id;
+    else if (el.name) sel += '[name="' + el.name + '"]';
+    const text = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    const item = { tag: el.tagName.toLowerCase(), selector: sel, text };
+    if (el.href) item.href = el.href.slice(0, 120);
+    if (el.type) item.type = el.type;
+    out.push(item);
+  }
+  return { title: document.title, url: location.href, items: out };
+})()`
+
+// DOMSummary extracts visible interactive elements (links, buttons, inputs) with selectors and short text.
+func (c *Conn) DOMSummary(ctx context.Context) (json.RawMessage, error) {
+	return c.Evaluate(ctx, domSummaryJS)
 }
 
 // DispatchMouse sends Input.dispatchMouseEvent.

@@ -64,3 +64,27 @@ func TestDryRunOperations(t *testing.T) {
 		t.Fatalf("expected 2 events for Scroll, got %d", len(dev.Events))
 	}
 }
+
+func TestSequenceDryRun(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-seq", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	steps := []SequenceStep{
+		{Action: "move", DX: 10, DY: -5},
+		{Action: "click", Button: "left"},
+		{Action: "sleep_ms", SleepMs: 50},
+		{Action: "type", Text: "a"},
+		{Action: "key", Combo: "enter"},
+		{Action: "scroll", Delta: -1},
+	}
+	if err := dev.ExecuteSequence(steps); err != nil {
+		t.Fatalf("ExecuteSequence: %v", err)
+	}
+	// move(3) + click(4) + sleep(0) + type 'a'(4) + key 'enter'(4) + scroll(2) = 17
+	if len(dev.Events) != 17 {
+		t.Fatalf("expected 17 events, got %d", len(dev.Events))
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -104,13 +105,14 @@ func (c *Client) Monitors(ctx context.Context) (json.RawMessage, error) {
 	return c.QueryJSON(ctx, "j/monitors")
 }
 
-// Dispatch executes a Hyprland dispatcher command (e.g. "workspace", "2").
+// Dispatch executes a Hyprland dispatcher command, translating legacy dispatchers
+// to Hyprland 0.56.2 Lua expressions when needed.
 func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string) error {
 	if dispatcher == "" {
 		return errors.New("hypr: empty dispatcher")
 	}
-	parts := append([]string{"dispatch", dispatcher}, args...)
-	cmd := strings.Join(parts, " ")
+	expr := TranslateDispatcher(dispatcher, args...)
+	cmd := "dispatch " + expr
 	resp, err := c.Send(ctx, cmd)
 	if err != nil {
 		return err
@@ -120,6 +122,82 @@ func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string
 		return fmt.Errorf("hypr: dispatch %q failed: %s", cmd, out)
 	}
 	return nil
+}
+
+// TranslateDispatcher converts legacy Hyprland dispatchers into Hyprland 0.56.2
+// Lua dispatcher expressions, passing `hl.*` expressions through unchanged.
+func TranslateDispatcher(dispatcher string, args ...string) string {
+	if strings.HasPrefix(dispatcher, "hl.") {
+		if len(args) == 0 {
+			return dispatcher
+		}
+		return dispatcher + " " + strings.Join(args, " ")
+	}
+	joined := strings.TrimSpace(strings.Join(args, " "))
+	switch dispatcher {
+	case "exec":
+		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", strconv.Quote(joined))
+	case "workspace":
+		if _, err := strconv.Atoi(joined); err == nil {
+			return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
+		}
+		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", strconv.Quote(joined))
+	case "killactive":
+		return "hl.dsp.window.close()"
+	case "fullscreen":
+		return "hl.dsp.window.fullscreen()"
+	case "togglefloating":
+		return "hl.dsp.window.float()"
+	case "movetoworkspace":
+		if _, err := strconv.Atoi(joined); err == nil {
+			return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
+		}
+		return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", strconv.Quote(joined))
+	case "cyclenext":
+		return "hl.dsp.window.cycle_next()"
+	default:
+		if len(args) == 0 {
+			return dispatcher
+		}
+		return dispatcher + " " + joined
+	}
+}
+
+// QueryCompact queries a Hyprland JSON endpoint and strips noisy fields unless verbose is true.
+func (c *Client) QueryCompact(ctx context.Context, endpoint string, verbose bool) (json.RawMessage, error) {
+	raw, err := c.QueryJSON(ctx, endpoint)
+	if err != nil || verbose {
+		return raw, err
+	}
+	switch strings.TrimPrefix(endpoint, "j/") {
+	case "clients":
+		return CompactJSONArray(raw, []string{"address", "class", "title", "workspace", "at", "size", "floating", "fullscreen"})
+	case "workspaces":
+		return CompactJSONArray(raw, []string{"id", "name", "monitor", "windows", "hasfullscreen"})
+	case "monitors":
+		return CompactJSONArray(raw, []string{"id", "name", "width", "height", "refreshRate", "x", "y", "scale", "activeWorkspace", "focused"})
+	default:
+		return raw, nil
+	}
+}
+
+// CompactJSONArray keeps only the specified keys from each object in a JSON array.
+func CompactJSONArray(raw json.RawMessage, keepKeys []string) (json.RawMessage, error) {
+	var items []map[string]any
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return raw, nil
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		compact := make(map[string]any, len(keepKeys))
+		for _, k := range keepKeys {
+			if v, ok := item[k]; ok {
+				compact[k] = v
+			}
+		}
+		out = append(out, compact)
+	}
+	return json.Marshal(out)
 }
 
 // Event represents a parsed line from Hyprland's .socket2.sock.

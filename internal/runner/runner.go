@@ -4,20 +4,29 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 )
 
-const DefaultTimeout = 30 * time.Second
+const (
+	DefaultTimeout        = 30 * time.Second
+	DefaultMaxOutputBytes = 4096
+	DefaultMaxOutputLines = 100
+)
 
 // Request describes a command or shell execution request.
 type Request struct {
-	Command string        `json:"command"`
-	Args    []string      `json:"args,omitempty"`
-	Shell   bool          `json:"shell,omitempty"`
-	Dir     string        `json:"dir,omitempty"`
-	Timeout time.Duration `json:"timeout,omitempty"`
-	Env     []string      `json:"env,omitempty"`
+	Command    string        `json:"command"`
+	Args       []string      `json:"args,omitempty"`
+	Shell      bool          `json:"shell,omitempty"`
+	Dir        string        `json:"dir,omitempty"`
+	Timeout    time.Duration `json:"timeout,omitempty"`
+	Env        []string      `json:"env,omitempty"`
+	MaxBytes   int           `json:"max_bytes,omitempty"`
+	MaxLines   int           `json:"max_lines,omitempty"`
+	FullOutput bool          `json:"full_output,omitempty"`
 }
 
 // Result holds the captured output and status of a command execution.
@@ -64,9 +73,24 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	err := cmd.Run()
 	elapsed := time.Since(start)
 
+	outStr := stdout.String()
+	errStr := stderr.String()
+	if !req.FullOutput {
+		maxBytes := req.MaxBytes
+		if maxBytes <= 0 {
+			maxBytes = DefaultMaxOutputBytes
+		}
+		maxLines := req.MaxLines
+		if maxLines <= 0 {
+			maxLines = DefaultMaxOutputLines
+		}
+		outStr = TruncateHeadTail(outStr, maxBytes, maxLines)
+		errStr = TruncateHeadTail(errStr, maxBytes, maxLines)
+	}
+
 	res := Result{
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
+		Stdout:     outStr,
+		Stderr:     errStr,
 		DurationMs: elapsed.Milliseconds(),
 	}
 
@@ -87,4 +111,37 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	return res, nil
+}
+
+// TruncateHeadTail keeps the head and tail of s when it exceeds maxBytes or maxLines.
+func TruncateHeadTail(s string, maxBytes, maxLines int) string {
+	if s == "" {
+		return s
+	}
+	if maxLines > 0 {
+		lines := strings.Split(s, "\n")
+		if len(lines) > maxLines {
+			headCount := maxLines / 2
+			tailCount := maxLines - headCount
+			head := strings.Join(lines[:headCount], "\n")
+			tail := strings.Join(lines[len(lines)-tailCount:], "\n")
+			omittedBytes := len(s) - len(head) - len(tail)
+			if omittedBytes < 0 {
+				omittedBytes = 0
+			}
+			s = fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", head, omittedBytes, tail)
+		}
+	}
+	if maxBytes > 0 && len(s) > maxBytes {
+		half := maxBytes / 2
+		if half < 1 {
+			half = 1
+		}
+		omitted := len(s) - 2*half
+		if omitted < 0 {
+			omitted = 0
+		}
+		s = fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", s[:half], omitted, s[len(s)-half:])
+	}
+	return s
 }

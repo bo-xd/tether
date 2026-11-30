@@ -44,14 +44,16 @@ func TestQueryAndDispatch(t *testing.T) {
 	sock := startMockHyprSocket(t, func(cmd string) string {
 		switch cmd {
 		case "j/workspaces":
-			return `[{"id":1,"name":"1"}]`
+			return `[{"id":1,"name":"1","monitor":"eDP-1","windows":2,"hasfullscreen":false,"lastwindow":"0x1","lastwindowtitle":"sh"}]`
 		case "j/clients":
-			return `[{"address":"0x1","class":"kitty"}]`
+			return `[{"address":"0x1","class":"kitty","title":"sh","grouped":[],"tags":[],"swallowing":"0x0"}]`
 		case "j/activewindow":
 			return `{"address":"0x1","title":"shell"}`
 		case "j/monitors":
-			return `[{"id":0,"name":"eDP-1"}]`
-		case "dispatch workspace 2":
+			return `[{"id":0,"name":"eDP-1","width":2880,"height":1800,"availableModes":["2880x1800@60Hz"]}]`
+		case "dispatch hl.dsp.focus({ workspace = 2 })":
+			return "ok"
+		case "dispatch hl.dsp.exec_cmd(\"kitty\")":
 			return "ok"
 		default:
 			return "unknown request"
@@ -74,10 +76,44 @@ func TestQueryAndDispatch(t *testing.T) {
 		t.Fatalf("Monitors failed: %v, %s", err, mon)
 	}
 	if err := c.Dispatch(ctx, "workspace", "2"); err != nil {
-		t.Fatalf("Dispatch failed: %v", err)
+		t.Fatalf("Dispatch workspace failed: %v", err)
+	}
+	if err := c.Dispatch(ctx, "hl.dsp.exec_cmd(\"kitty\")"); err != nil {
+		t.Fatalf("Dispatch hl.* failed: %v", err)
 	}
 	if err := c.Dispatch(ctx, "badcmd"); err == nil {
 		t.Fatal("expected error for badcmd")
+	}
+
+	compactClients, err := c.QueryCompact(ctx, "clients", false)
+	if err != nil || strings.Contains(string(compactClients), "grouped") || !strings.Contains(string(compactClients), "kitty") {
+		t.Fatalf("QueryCompact clients failed: %v, %s", err, compactClients)
+	}
+	verboseClients, err := c.QueryCompact(ctx, "clients", true)
+	if err != nil || !strings.Contains(string(verboseClients), "grouped") {
+		t.Fatalf("QueryCompact verbose clients failed: %v, %s", err, verboseClients)
+	}
+}
+
+func TestTranslateDispatcher(t *testing.T) {
+	cases := []struct {
+		disp string
+		args []string
+		want string
+	}{
+		{"hl.dsp.window.close()", nil, "hl.dsp.window.close()"},
+		{"exec", []string{"kitty", "--single-instance"}, `hl.dsp.exec_cmd("kitty --single-instance")`},
+		{"workspace", []string{"3"}, "hl.dsp.focus({ workspace = 3 })"},
+		{"killactive", nil, "hl.dsp.window.close()"},
+		{"fullscreen", nil, "hl.dsp.window.fullscreen()"},
+		{"togglefloating", nil, "hl.dsp.window.float()"},
+		{"movetoworkspace", []string{"4"}, "hl.dsp.window.move({ workspace = 4 })"},
+		{"cyclenext", nil, "hl.dsp.window.cycle_next()"},
+	}
+	for _, tc := range cases {
+		if got := TranslateDispatcher(tc.disp, tc.args...); got != tc.want {
+			t.Errorf("TranslateDispatcher(%q, %v) = %q, want %q", tc.disp, tc.args, got, tc.want)
+		}
 	}
 }
 

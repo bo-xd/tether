@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"ai-control/internal/cdp"
 	"ai-control/internal/hypr"
+	"ai-control/internal/policy"
 	"ai-control/internal/runner"
 	"ai-control/internal/uinput"
 )
@@ -55,23 +59,38 @@ type textContent struct {
 	Text string `json:"text"`
 }
 
-// Server is a zero-dependency JSON-RPC 2.0 stdio MCP server.
+// Server is a zero-dependency JSON-RPC 2.0 stdio MCP server with policy enforcement.
 type Server struct {
-	HyprBaseURL string
-	CDPBaseURL  string
+	Policy     *policy.Manager
+	CDPBaseURL string
+	TraySocket string
 }
 
-// NewServer creates an MCP server with default local endpoints.
-func NewServer() *Server {
+// NewServer creates an MCP server backed by ~/.config/ai-control/config.json.
+func NewServer() (*Server, error) {
+	pm, err := policy.LoadOrCreate("")
+	if err != nil {
+		return nil, err
+	}
+	return NewServerWithPolicy(pm), nil
+}
+
+// NewServerWithPolicy creates an MCP server using the provided policy.Manager.
+func NewServerWithPolicy(pm *policy.Manager) *Server {
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" {
+		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
 	return &Server{
+		Policy:     pm,
 		CDPBaseURL: "http://127.0.0.1:9222",
+		TraySocket: filepath.Join(runtimeDir, "ai-control.sock"),
 	}
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	scanner := bufio.NewScanner(r)
-	// Allow larger JSON payloads (e.g., base64 screenshots).
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	enc := json.NewEncoder(w)
 
@@ -94,7 +113,6 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			})
 			continue
 		}
-		// Notifications have no id and expect no response.
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
@@ -115,7 +133,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "ai-control", "version": "0.1.0"},
+				"serverInfo":      map[string]any{"name": "ai-control", "version": "0.2.0"},
 			},
 		}
 	case "ping":
@@ -131,8 +149,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 				Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 			}
 		}
-		res := s.callTool(ctx, params)
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: res}
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: s.callTool(ctx, params)}
 	default:
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -143,78 +160,27 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 }
 
 func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult {
+	if s.Policy != nil {
+		_, _ = s.Policy.ReloadIfChanged()
+	}
+
 	switch params.Name {
 	case "exec":
-		var args struct {
-			Command   string   `json:"command"`
-			Args      []string `json:"args"`
-			Shell     bool     `json:"shell"`
-			Dir       string   `json:"dir"`
-			TimeoutMs int      `json:"timeout_ms"`
-		}
-		if err := json.Unmarshal(params.Arguments, &args); err != nil {
-			return errTool(err)
-		}
-		res, err := runner.Run(ctx, runner.Request{
-			Command: args.Command,
-			Args:    args.Args,
-			Shell:   args.Shell,
-			Dir:     args.Dir,
-			Timeout: time.Duration(args.TimeoutMs) * time.Millisecond,
-		})
-		if err != nil && !res.TimedOut {
-			return errTool(err)
-		}
-		return jsonTool(res)
+		return s.callExec(ctx, params.Arguments)
 
 	case "hypr_workspaces", "hypr_clients", "hypr_activewindow", "hypr_monitors":
-		c, err := hypr.NewClient()
-		if err != nil {
-			return errTool(err)
-		}
-		endpoint := strings.TrimPrefix(params.Name, "hypr_")
-		raw, err := c.QueryJSON(ctx, endpoint)
-		if err != nil {
-			return errTool(err)
-		}
-		return okTool(string(raw))
+		return s.callHyprQuery(ctx, params.Name, params.Arguments)
 
 	case "hypr_dispatch":
-		var args struct {
-			Dispatcher string   `json:"dispatcher"`
-			Args       []string `json:"args"`
-		}
-		if err := json.Unmarshal(params.Arguments, &args); err != nil {
-			return errTool(err)
-		}
-		c, err := hypr.NewClient()
-		if err != nil {
-			return errTool(err)
-		}
-		if err := c.Dispatch(ctx, args.Dispatcher, args.Args...); err != nil {
-			return errTool(err)
-		}
-		return okTool("ok")
+		return s.callHyprDispatch(ctx, params.Arguments)
 
-	case "input_type", "input_key", "input_move", "input_click", "input_scroll":
-		return s.callInputTool(params.Name, params.Arguments)
+	case "input_type", "input_key", "input_move", "input_click", "input_scroll", "input_sequence":
+		return s.callInputTool(ctx, params.Name, params.Arguments)
 
 	case "cdp_targets":
-		var args struct {
-			BaseURL string `json:"base_url"`
-		}
-		_ = json.Unmarshal(params.Arguments, &args)
-		base := args.BaseURL
-		if base == "" {
-			base = s.CDPBaseURL
-		}
-		targets, err := cdp.ListTargets(ctx, base)
-		if err != nil {
-			return errTool(err)
-		}
-		return jsonTool(targets)
+		return s.callCDPTargets(ctx, params.Arguments)
 
-	case "cdp_navigate", "cdp_eval", "cdp_screenshot":
+	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary":
 		return s.callCDPTool(ctx, params.Name, params.Arguments)
 
 	default:
@@ -222,11 +188,130 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	}
 }
 
-func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult {
+func (s *Server) callExec(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		Command    string   `json:"command"`
+		Args       []string `json:"args"`
+		Shell      bool     `json:"shell"`
+		Dir        string   `json:"dir"`
+		TimeoutMs  int      `json:"timeout_ms"`
+		FullOutput bool     `json:"full_output"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
+	fullCmd := args.Command
+	if len(args.Args) > 0 {
+		fullCmd += " " + strings.Join(args.Args, " ")
+	}
+	if s.Policy != nil {
+		if err := s.Policy.CheckExec(fullCmd, args.Dir); err != nil {
+			s.pushTrayAudit("exec", fullCmd, false, err.Error())
+			return errTool(err)
+		}
+	}
+	cfg := s.policyConfig()
+	res, err := runner.Run(ctx, runner.Request{
+		Command:    args.Command,
+		Args:       args.Args,
+		Shell:      args.Shell,
+		Dir:        args.Dir,
+		Timeout:    time.Duration(args.TimeoutMs) * time.Millisecond,
+		MaxBytes:   cfg.MaxOutputBytes,
+		MaxLines:   cfg.MaxOutputLines,
+		FullOutput: args.FullOutput,
+	})
+	if err != nil && !res.TimedOut {
+		s.pushTrayAudit("exec", fullCmd, false, err.Error())
+		return errTool(err)
+	}
+	s.pushTrayAudit("exec", fullCmd, true, "")
+	return jsonTool(res)
+}
+
+func (s *Server) callHyprQuery(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		Verbose bool `json:"verbose"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+
+	endpoint := strings.TrimPrefix(name, "hypr_")
+	if s.Policy != nil {
+		if err := s.Policy.CheckHypr(endpoint, false); err != nil {
+			s.pushTrayAudit("hypr", endpoint, false, err.Error())
+			return errTool(err)
+		}
+	}
+	c, err := hypr.NewClient()
+	if err != nil {
+		return errTool(err)
+	}
+	raw, err := c.QueryCompact(ctx, endpoint, args.Verbose)
+	if err != nil {
+		return errTool(err)
+	}
+	if s.Policy != nil {
+		switch endpoint {
+		case "clients":
+			if filtered, fErr := s.Policy.FilterClients(raw); fErr == nil {
+				raw = filtered
+			}
+		case "activewindow":
+			var win struct {
+				Class string `json:"class"`
+				Title string `json:"title"`
+			}
+			if json.Unmarshal(raw, &win) == nil && s.Policy.IsWindowDenied(win.Class, win.Title) {
+				s.pushTrayAudit("hypr", "activewindow", false, "active window denied by policy")
+				return errTool(fmt.Errorf("policy denied (hypr): active window %q is restricted", win.Class))
+			}
+		}
+	}
+	s.pushTrayAudit("hypr", endpoint, true, "")
+	return okTool(string(raw))
+}
+
+func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		Dispatcher string   `json:"dispatcher"`
+		Args       []string `json:"args"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
+	if s.Policy != nil {
+		if err := s.Policy.CheckHypr("dispatch "+args.Dispatcher, true); err != nil {
+			s.pushTrayAudit("hypr", "dispatch "+args.Dispatcher, false, err.Error())
+			return errTool(err)
+		}
+	}
+	c, err := hypr.NewClient()
+	if err != nil {
+		return errTool(err)
+	}
+	if err := c.Dispatch(ctx, args.Dispatcher, args.Args...); err != nil {
+		return errTool(err)
+	}
+	s.pushTrayAudit("hypr", "dispatch "+args.Dispatcher, true, "")
+	return okTool("ok")
+}
+
+func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var base struct {
 		DryRun bool `json:"dry_run"`
 	}
 	_ = json.Unmarshal(rawArgs, &base)
+
+	if s.Policy != nil {
+		if err := s.Policy.CheckUinput(name); err != nil {
+			s.pushTrayAudit("uinput", name, false, err.Error())
+			return errTool(err)
+		}
+		if err := s.checkActiveWindowAllowed(ctx); err != nil {
+			s.pushTrayAudit("uinput", name, false, err.Error())
+			return errTool(err)
+		}
+	}
 
 	dev, err := uinput.OpenVirtualDevice("ai-control-mcp", base.DryRun)
 	if err != nil {
@@ -242,9 +327,7 @@ func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult 
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		if err := dev.TypeText(args.Text); err != nil {
-			return errTool(err)
-		}
+		err = dev.TypeText(args.Text)
 	case "input_key":
 		var args struct {
 			Combo string `json:"combo"`
@@ -252,9 +335,7 @@ func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult 
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		if err := dev.KeyCombo(args.Combo); err != nil {
-			return errTool(err)
-		}
+		err = dev.KeyCombo(args.Combo)
 	case "input_move":
 		var args struct {
 			DX int32 `json:"dx"`
@@ -263,9 +344,7 @@ func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult 
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		if err := dev.MoveRel(args.DX, args.DY); err != nil {
-			return errTool(err)
-		}
+		err = dev.MoveRel(args.DX, args.DY)
 	case "input_click":
 		var args struct {
 			Button string `json:"button"`
@@ -273,9 +352,7 @@ func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult 
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		if err := dev.Click(args.Button); err != nil {
-			return errTool(err)
-		}
+		err = dev.Click(args.Button)
 	case "input_scroll":
 		var args struct {
 			Delta int32 `json:"delta"`
@@ -283,30 +360,81 @@ func (s *Server) callInputTool(name string, rawArgs json.RawMessage) toolResult 
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		if err := dev.Scroll(args.Delta); err != nil {
+		err = dev.Scroll(args.Delta)
+	case "input_sequence":
+		var args struct {
+			Steps []uinput.SequenceStep `json:"steps"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
+		err = dev.ExecuteSequence(args.Steps)
 	}
 
+	if err != nil {
+		return errTool(err)
+	}
+	s.pushTrayAudit("uinput", name, true, "")
 	if base.DryRun {
 		return jsonTool(map[string]any{"dry_run": true, "events": len(dev.Events)})
 	}
 	return okTool("ok")
 }
 
-func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
-	var common struct {
-		WSURL      string `json:"ws_url"`
-		URL        string `json:"url"`
-		Expression string `json:"expression"`
+func (s *Server) callCDPTargets(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		BaseURL string `json:"base_url"`
+		Verbose bool   `json:"verbose"`
 	}
-	if err := json.Unmarshal(rawArgs, &common); err != nil {
+	_ = json.Unmarshal(rawArgs, &args)
+	if s.Policy != nil {
+		if err := s.Policy.CheckCDP("targets", "", false); err != nil {
+			s.pushTrayAudit("cdp", "targets", false, err.Error())
+			return errTool(err)
+		}
+	}
+	base := args.BaseURL
+	if base == "" {
+		base = s.CDPBaseURL
+	}
+	targets, err := cdp.ListTargetsFiltered(ctx, base, args.Verbose)
+	if err != nil {
 		return errTool(err)
 	}
-	if common.WSURL == "" {
+	s.pushTrayAudit("cdp", "targets", true, "")
+	return jsonTool(targets)
+}
+
+func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		WSURL      string            `json:"ws_url"`
+		URL        string            `json:"url"`
+		Expression string            `json:"expression"`
+		Format     string            `json:"format"`
+		Quality    int               `json:"quality"`
+		Scale      float64           `json:"scale"`
+		Clip       *cdp.ViewportClip `json:"clip"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
+	if args.WSURL == "" {
 		return errTool(fmt.Errorf("ws_url is required"))
 	}
-	conn, err := cdp.Connect(ctx, common.WSURL)
+
+	isMutation := name == "cdp_navigate" || name == "cdp_eval"
+	if s.Policy != nil {
+		if err := s.Policy.CheckCDP(name, args.URL, isMutation); err != nil {
+			s.pushTrayAudit("cdp", name, false, err.Error())
+			return errTool(err)
+		}
+		if err := s.checkActiveWindowAllowed(ctx); err != nil {
+			s.pushTrayAudit("cdp", name, false, err.Error())
+			return errTool(err)
+		}
+	}
+
+	conn, err := cdp.Connect(ctx, args.WSURL)
 	if err != nil {
 		return errTool(err)
 	}
@@ -314,26 +442,90 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 
 	switch name {
 	case "cdp_navigate":
-		res, err := conn.Navigate(ctx, common.URL)
+		res, err := conn.Navigate(ctx, args.URL)
 		if err != nil {
 			return errTool(err)
 		}
+		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
 	case "cdp_eval":
-		res, err := conn.Evaluate(ctx, common.Expression)
+		res, err := conn.Evaluate(ctx, args.Expression)
 		if err != nil {
 			return errTool(err)
 		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool(string(res))
+	case "cdp_dom_summary":
+		res, err := conn.DOMSummary(ctx)
+		if err != nil {
+			return errTool(err)
+		}
+		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
 	case "cdp_screenshot":
-		b64, err := conn.Screenshot(ctx)
+		b64, err := conn.CaptureScreenshot(ctx, &cdp.ScreenshotOptions{
+			Format:  args.Format,
+			Quality: args.Quality,
+			Scale:   args.Scale,
+			Clip:    args.Clip,
+		})
 		if err != nil {
 			return errTool(err)
 		}
+		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(b64)
 	default:
 		return errTool(fmt.Errorf("unknown cdp tool: %s", name))
 	}
+}
+
+func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
+	if s.Policy == nil {
+		return nil
+	}
+	c, err := hypr.NewClient()
+	if err != nil {
+		return nil // Hyprland not active in this environment
+	}
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return nil
+	}
+	var win struct {
+		Class string `json:"class"`
+		Title string `json:"title"`
+	}
+	if json.Unmarshal(raw, &win) == nil && s.Policy.IsWindowDenied(win.Class, win.Title) {
+		return fmt.Errorf("policy denied: active window %q (%q) is restricted", win.Class, win.Title)
+	}
+	return nil
+}
+
+func (s *Server) policyConfig() policy.Config {
+	if s.Policy != nil {
+		return s.Policy.Config()
+	}
+	return policy.DefaultConfig()
+}
+
+// pushTrayAudit best-effort notifies the tray daemon over $XDG_RUNTIME_DIR/ai-control.sock.
+func (s *Server) pushTrayAudit(tool, action string, allowed bool, reason string) {
+	if s.TraySocket == "" {
+		return
+	}
+	conn, err := net.DialTimeout("unix", s.TraySocket, 100*time.Millisecond)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	_ = json.NewEncoder(conn).Encode(map[string]any{
+		"op":      "record_audit",
+		"tool":    tool,
+		"action":  action,
+		"allowed": allowed,
+		"reason":  reason,
+	})
 }
 
 func okTool(text string) toolResult {
@@ -356,110 +548,69 @@ func jsonTool(v any) toolResult {
 }
 
 func schema(props map[string]any, required ...string) map[string]any {
-	s := map[string]any{
-		"type":       "object",
-		"properties": props,
-	}
+	s := map[string]any{"type": "object", "properties": props}
 	if len(required) > 0 {
 		s["required"] = required
 	}
 	return s
 }
 
+func strProp() map[string]any  { return map[string]any{"type": "string"} }
+func boolProp() map[string]any { return map[string]any{"type": "boolean"} }
+func intProp() map[string]any  { return map[string]any{"type": "integer"} }
+func numProp() map[string]any  { return map[string]any{"type": "number"} }
+
 func toolDefinitions() []toolDef {
 	return []toolDef{
 		{
 			Name:        "exec",
-			Description: "Execute a local command or shell script",
+			Description: "Run command or shell script",
 			InputSchema: schema(map[string]any{
-				"command":    map[string]any{"type": "string"},
-				"args":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"shell":      map[string]any{"type": "boolean"},
-				"dir":        map[string]any{"type": "string"},
-				"timeout_ms": map[string]any{"type": "integer"},
+				"command":     strProp(),
+				"args":        map[string]any{"type": "array", "items": strProp()},
+				"shell":       boolProp(),
+				"dir":         strProp(),
+				"timeout_ms":  intProp(),
+				"full_output": boolProp(),
 			}, "command"),
 		},
-		{Name: "hypr_workspaces", Description: "List Hyprland workspaces", InputSchema: schema(map[string]any{})},
-		{Name: "hypr_clients", Description: "List Hyprland windows/clients", InputSchema: schema(map[string]any{})},
-		{Name: "hypr_activewindow", Description: "Get active Hyprland window", InputSchema: schema(map[string]any{})},
-		{Name: "hypr_monitors", Description: "List Hyprland monitors", InputSchema: schema(map[string]any{})},
+		{Name: "hypr_workspaces", Description: "List workspaces", InputSchema: schema(map[string]any{"verbose": boolProp()})},
+		{Name: "hypr_clients", Description: "List windows", InputSchema: schema(map[string]any{"verbose": boolProp()})},
+		{Name: "hypr_activewindow", Description: "Get active window", InputSchema: schema(map[string]any{})},
+		{Name: "hypr_monitors", Description: "List monitors", InputSchema: schema(map[string]any{"verbose": boolProp()})},
 		{
 			Name:        "hypr_dispatch",
-			Description: "Run a Hyprland dispatcher",
+			Description: "Run Hyprland dispatcher (Lua or legacy)",
 			InputSchema: schema(map[string]any{
-				"dispatcher": map[string]any{"type": "string"},
-				"args":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"dispatcher": strProp(),
+				"args":       map[string]any{"type": "array", "items": strProp()},
 			}, "dispatcher"),
 		},
+		{Name: "input_type", Description: "Type text", InputSchema: schema(map[string]any{"text": strProp(), "dry_run": boolProp()}, "text")},
+		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "dry_run": boolProp()}, "combo")},
+		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "dry_run": boolProp()}, "dx", "dy")},
+		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "dry_run": boolProp()})},
+		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "dry_run": boolProp()}, "delta")},
 		{
-			Name:        "input_type",
-			Description: "Type text via /dev/uinput",
+			Name:        "input_sequence",
+			Description: "Run batched input steps",
 			InputSchema: schema(map[string]any{
-				"text":    map[string]any{"type": "string"},
-				"dry_run": map[string]any{"type": "boolean"},
-			}, "text"),
+				"steps":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"dry_run": boolProp(),
+			}, "steps"),
 		},
-		{
-			Name:        "input_key",
-			Description: "Send key combo via /dev/uinput (e.g. ctrl+c)",
-			InputSchema: schema(map[string]any{
-				"combo":   map[string]any{"type": "string"},
-				"dry_run": map[string]any{"type": "boolean"},
-			}, "combo"),
-		},
-		{
-			Name:        "input_move",
-			Description: "Move mouse relatively via /dev/uinput",
-			InputSchema: schema(map[string]any{
-				"dx":      map[string]any{"type": "integer"},
-				"dy":      map[string]any{"type": "integer"},
-				"dry_run": map[string]any{"type": "boolean"},
-			}, "dx", "dy"),
-		},
-		{
-			Name:        "input_click",
-			Description: "Click mouse button via /dev/uinput",
-			InputSchema: schema(map[string]any{
-				"button":  map[string]any{"type": "string"},
-				"dry_run": map[string]any{"type": "boolean"},
-			}),
-		},
-		{
-			Name:        "input_scroll",
-			Description: "Scroll mouse wheel via /dev/uinput",
-			InputSchema: schema(map[string]any{
-				"delta":   map[string]any{"type": "integer"},
-				"dry_run": map[string]any{"type": "boolean"},
-			}, "delta"),
-		},
-		{
-			Name:        "cdp_targets",
-			Description: "List Chrome CDP targets",
-			InputSchema: schema(map[string]any{
-				"base_url": map[string]any{"type": "string"},
-			}),
-		},
-		{
-			Name:        "cdp_navigate",
-			Description: "Navigate a Chrome CDP target",
-			InputSchema: schema(map[string]any{
-				"ws_url": map[string]any{"type": "string"},
-				"url":    map[string]any{"type": "string"},
-			}, "ws_url", "url"),
-		},
-		{
-			Name:        "cdp_eval",
-			Description: "Evaluate JS in a Chrome CDP target",
-			InputSchema: schema(map[string]any{
-				"ws_url":     map[string]any{"type": "string"},
-				"expression": map[string]any{"type": "string"},
-			}, "ws_url", "expression"),
-		},
+		{Name: "cdp_targets", Description: "List Chrome CDP targets", InputSchema: schema(map[string]any{"base_url": strProp(), "verbose": boolProp()})},
+		{Name: "cdp_navigate", Description: "Navigate CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "url": strProp()}, "ws_url", "url")},
+		{Name: "cdp_eval", Description: "Eval JS in CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "expression": strProp()}, "ws_url", "expression")},
+		{Name: "cdp_dom_summary", Description: "Summarize visible DOM controls", InputSchema: schema(map[string]any{"ws_url": strProp()}, "ws_url")},
 		{
 			Name:        "cdp_screenshot",
-			Description: "Capture base64 PNG screenshot from a Chrome CDP target",
+			Description: "Capture JPEG/PNG screenshot",
 			InputSchema: schema(map[string]any{
-				"ws_url": map[string]any{"type": "string"},
+				"ws_url":  strProp(),
+				"format":  strProp(),
+				"quality": intProp(),
+				"scale":   numProp(),
 			}, "ws_url"),
 		},
 	}

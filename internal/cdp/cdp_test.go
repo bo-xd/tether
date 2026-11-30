@@ -79,7 +79,7 @@ func TestCDPClientAndWS(t *testing.T) {
 			_, _ = w.Write([]byte(`{"Browser":"Chrome/130.0"}`))
 		case "/json/list":
 			wsURL := "ws://" + strings.TrimPrefix(srvURL, "http://") + "/devtools/page/1"
-			_, _ = fmt.Fprintf(w, `[{"id":"1","title":"Test","type":"page","url":"about:blank","webSocketDebuggerUrl":%q}]`, wsURL)
+			_, _ = fmt.Fprintf(w, `[{"id":"1","title":"Test","type":"page","url":"about:blank","webSocketDebuggerUrl":%q},{"id":"2","title":"SW","type":"service_worker","url":"sw.js","webSocketDebuggerUrl":""}]`, wsURL)
 		case "/devtools/page/1":
 			hj, ok := w.(http.Hijacker)
 			if !ok {
@@ -110,9 +110,14 @@ func TestCDPClientAndWS(t *testing.T) {
 				case "Page.navigate":
 					result = map[string]any{"frameId": "F1"}
 				case "Runtime.evaluate":
-					result = map[string]any{"result": map[string]any{"value": 42}}
+					if strings.Contains(fmt.Sprint(req.Params), "querySelectorAll") {
+						result = map[string]any{"result": map[string]any{"value": map[string]any{"title": "Test", "items": []any{map[string]any{"tag": "button", "selector": "button#go", "text": "Go"}}}}}
+					} else {
+						result = map[string]any{"result": map[string]any{"value": 42}}
+					}
 				case "Page.captureScreenshot":
-					result = map[string]any{"data": "iVBORw0KGgo="}
+					pBytes, _ := json.Marshal(req.Params)
+					result = map[string]any{"data": "shot:" + string(pBytes)}
 				default:
 					result = map[string]any{}
 				}
@@ -140,8 +145,12 @@ func TestCDPClientAndWS(t *testing.T) {
 	}
 
 	targets, err := ListTargets(ctx, srv.URL)
-	if err != nil || len(targets) != 1 {
+	if err != nil || len(targets) != 2 {
 		t.Fatalf("ListTargets failed: %v, %+v", err, targets)
+	}
+	pageOnly, err := ListTargetsFiltered(ctx, srv.URL, false)
+	if err != nil || len(pageOnly) != 1 || pageOnly[0].Type != "page" {
+		t.Fatalf("ListTargetsFiltered failed: %v, %+v", err, pageOnly)
 	}
 
 	conn, err := Connect(ctx, targets[0].WebSocketDebuggerURL)
@@ -160,8 +169,21 @@ func TestCDPClientAndWS(t *testing.T) {
 		t.Fatalf("Evaluate failed: %v, %s", err, eval)
 	}
 
+	dom, err := conn.DOMSummary(ctx)
+	if err != nil || !strings.Contains(string(dom), "button#go") {
+		t.Fatalf("DOMSummary failed: %v, %s", err, dom)
+	}
+
 	shot, err := conn.Screenshot(ctx)
-	if err != nil || shot != "iVBORw0KGgo=" {
-		t.Fatalf("Screenshot failed: %v, %q", err, shot)
+	if err != nil || !strings.Contains(shot, `"format":"jpeg"`) || !strings.Contains(shot, `"quality":60`) {
+		t.Fatalf("Screenshot default JPEG failed: %v, %q", err, shot)
+	}
+
+	clipShot, err := conn.CaptureScreenshot(ctx, &ScreenshotOptions{
+		Format: "png",
+		Clip:   &ViewportClip{X: 10, Y: 20, Width: 300, Height: 200, Scale: 0.5},
+	})
+	if err != nil || !strings.Contains(clipShot, `"format":"png"`) || !strings.Contains(clipShot, `"scale":0.5`) {
+		t.Fatalf("CaptureScreenshot clip failed: %v, %q", err, clipShot)
 	}
 }
