@@ -81,6 +81,7 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 			AllowHypr:      cfg.AllowHypr,
 			AllowUinput:    cfg.AllowUinput,
 			AllowCDP:       cfg.AllowCDP,
+			AllowScreen:    cfg.AllowScreen,
 			LastTool:       lt,
 			LastActionTime: lat,
 			WebUIURL:       webURL,
@@ -104,6 +105,7 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 		AllowHypr:   cfg.AllowHypr,
 		AllowUinput: cfg.AllowUinput,
 		AllowCDP:    cfg.AllowCDP,
+		AllowScreen: cfg.AllowScreen,
 		WebUIURL:    webUI.URL(),
 	}, Callbacks{
 		OnTogglePause: func() {
@@ -123,6 +125,8 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 					c.AllowUinput = !c.AllowUinput
 				case "cdp":
 					c.AllowCDP = !c.AllowCDP
+				case "screen":
+					c.AllowScreen = !c.AllowScreen
 				case "read_only":
 					c.ReadOnly = !c.ReadOnly
 				}

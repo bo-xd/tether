@@ -1,0 +1,189 @@
+package screen
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"os/exec"
+	"strings"
+
+	"ai-control/internal/hypr"
+)
+
+// Options configures screen capture via grim and Go stdlib image encoding.
+type Options struct {
+	ActiveWindow bool    `json:"active_window,omitempty"`
+	Region       string  `json:"region,omitempty"` // "x,y wxh"
+	Format       string  `json:"format,omitempty"` // "jpeg" (default) or "png"
+	Quality      int     `json:"quality,omitempty"`
+	Scale        float64 `json:"scale,omitempty"`
+	OutputPath   string  `json:"output_path,omitempty"`
+
+	// Test hooks (unexported in JSON)
+	GrimFunc         func(ctx context.Context, region string) ([]byte, error) `json:"-"`
+	ActiveRegionFunc func(ctx context.Context) (string, error)                `json:"-"`
+}
+
+// Result holds the encoded screenshot bytes and metadata.
+type Result struct {
+	Data   []byte `json:"-"`
+	Base64 string `json:"base64,omitempty"`
+	Format string `json:"format"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Bytes  int    `json:"bytes"`
+}
+
+// Capture grabs the screen (or region / active window) using grim and encodes it.
+func Capture(ctx context.Context, opts Options) (Result, error) {
+	region := strings.TrimSpace(opts.Region)
+	if opts.ActiveWindow && region == "" {
+		var err error
+		if opts.ActiveRegionFunc != nil {
+			region, err = opts.ActiveRegionFunc(ctx)
+		} else {
+			region, err = activeWindowRegion(ctx)
+		}
+		if err != nil {
+			return Result{}, err
+		}
+	}
+
+	var pngBytes []byte
+	var err error
+	if opts.GrimFunc != nil {
+		pngBytes, err = opts.GrimFunc(ctx, region)
+	} else {
+		pngBytes, err = runGrim(ctx, region)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		return Result{}, fmt.Errorf("screen: decode grim png: %w", err)
+	}
+
+	if opts.Scale > 0 && opts.Scale != 1.0 {
+		img = scaleImage(img, opts.Scale)
+	}
+
+	format := strings.ToLower(strings.TrimSpace(opts.Format))
+	if format == "" {
+		format = "jpeg"
+	}
+	quality := opts.Quality
+	if quality <= 0 || quality > 100 {
+		quality = 60
+	}
+
+	var out bytes.Buffer
+	switch format {
+	case "jpeg", "jpg":
+		format = "jpeg"
+		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err != nil {
+			return Result{}, fmt.Errorf("screen: encode jpeg: %w", err)
+		}
+	case "png":
+		if err := png.Encode(&out, img); err != nil {
+			return Result{}, fmt.Errorf("screen: encode png: %w", err)
+		}
+	default:
+		return Result{}, fmt.Errorf("screen: unsupported format %q (expected jpeg or png)", format)
+	}
+
+	data := out.Bytes()
+	if opts.OutputPath != "" {
+		if err := os.WriteFile(opts.OutputPath, data, 0o644); err != nil {
+			return Result{}, fmt.Errorf("screen: write %s: %w", opts.OutputPath, err)
+		}
+	}
+
+	b := img.Bounds()
+	return Result{
+		Data:   data,
+		Base64: base64.StdEncoding.EncodeToString(data),
+		Format: format,
+		Width:  b.Dx(),
+		Height: b.Dy(),
+		Bytes:  len(data),
+	}, nil
+}
+
+func runGrim(ctx context.Context, region string) ([]byte, error) {
+	grimPath := "/usr/bin/grim"
+	if _, err := os.Stat(grimPath); err != nil {
+		p, lErr := exec.LookPath("grim")
+		if lErr != nil {
+			return nil, errors.New("screen: grim not found")
+		}
+		grimPath = p
+	}
+	var args []string
+	if region != "" {
+		args = append(args, "-g", region)
+	}
+	args = append(args, "-t", "png", "-")
+
+	cmd := exec.CommandContext(ctx, grimPath, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("screen: grim failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func activeWindowRegion(ctx context.Context) (string, error) {
+	c, err := hypr.NewClient()
+	if err != nil {
+		return "", err
+	}
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return "", err
+	}
+	var win struct {
+		At   [2]int `json:"at"`
+		Size [2]int `json:"size"`
+	}
+	if err := json.Unmarshal(raw, &win); err != nil {
+		return "", fmt.Errorf("screen: parse activewindow: %w", err)
+	}
+	if win.Size[0] <= 0 || win.Size[1] <= 0 {
+		return "", errors.New("screen: active window has zero size")
+	}
+	return fmt.Sprintf("%d,%d %dx%d", win.At[0], win.At[1], win.Size[0], win.Size[1]), nil
+}
+
+func scaleImage(src image.Image, scale float64) image.Image {
+	sb := src.Bounds()
+	sw := sb.Dx()
+	sh := sb.Dy()
+	dw := int(float64(sw) * scale)
+	dh := int(float64(sh) * scale)
+	if dw < 1 {
+		dw = 1
+	}
+	if dh < 1 {
+		dh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := sb.Min.Y + (y*sh)/dh
+		for x := 0; x < dw; x++ {
+			sx := sb.Min.X + (x*sw)/dw
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst
+}

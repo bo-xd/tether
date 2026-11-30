@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"ai-control/internal/hypr"
 	"ai-control/internal/policy"
 	"ai-control/internal/runner"
+	"ai-control/internal/screen"
 	"ai-control/internal/uinput"
 )
 
@@ -174,8 +176,14 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "hypr_dispatch":
 		return s.callHyprDispatch(ctx, params.Arguments)
 
-	case "input_type", "input_key", "input_move", "input_click", "input_scroll", "input_sequence":
+	case "input_type", "input_key", "input_move", "input_click", "input_click_at", "input_scroll", "input_sequence":
 		return s.callInputTool(ctx, params.Name, params.Arguments)
+
+	case "screen_capture":
+		return s.callScreenCapture(ctx, params.Arguments)
+
+	case "clipboard_get", "clipboard_set":
+		return s.callClipboard(ctx, params.Name, params.Arguments)
 
 	case "cdp_targets":
 		return s.callCDPTargets(ctx, params.Arguments)
@@ -353,6 +361,18 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 			return errTool(err)
 		}
 		err = dev.Click(args.Button)
+	case "input_click_at":
+		var args struct {
+			X       int32  `json:"x"`
+			Y       int32  `json:"y"`
+			ScreenW int32  `json:"screen_w"`
+			ScreenH int32  `json:"screen_h"`
+			Button  string `json:"button"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil {
+			return errTool(err)
+		}
+		err = dev.ClickAt(args.X, args.Y, args.ScreenW, args.ScreenH, args.Button)
 	case "input_scroll":
 		var args struct {
 			Delta int32 `json:"delta"`
@@ -479,26 +499,105 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 }
 
-func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
-	if s.Policy == nil {
-		return nil
-	}
+func (s *Server) activeWindowMeta(ctx context.Context) (string, string) {
 	c, err := hypr.NewClient()
 	if err != nil {
-		return nil // Hyprland not active in this environment
+		return "", ""
 	}
 	raw, err := c.ActiveWindow(ctx)
 	if err != nil {
-		return nil
+		return "", ""
 	}
 	var win struct {
 		Class string `json:"class"`
 		Title string `json:"title"`
 	}
-	if json.Unmarshal(raw, &win) == nil && s.Policy.IsWindowDenied(win.Class, win.Title) {
-		return fmt.Errorf("policy denied: active window %q (%q) is restricted", win.Class, win.Title)
+	_ = json.Unmarshal(raw, &win)
+	return win.Class, win.Title
+}
+
+func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
+	if s.Policy == nil {
+		return nil
+	}
+	class, title := s.activeWindowMeta(ctx)
+	if class == "" && title == "" {
+		return nil
+	}
+	if s.Policy.IsWindowDenied(class, title) {
+		return fmt.Errorf("policy denied: active window %q (%q) is restricted", class, title)
 	}
 	return nil
+}
+
+func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var opts screen.Options
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &opts); err != nil {
+			return errTool(err)
+		}
+	}
+	if s.Policy != nil {
+		class, title := s.activeWindowMeta(ctx)
+		if err := s.Policy.CheckScreen(class, title); err != nil {
+			s.pushTrayAudit("screen", "capture", false, err.Error())
+			return errTool(err)
+		}
+	}
+	res, err := screen.Capture(ctx, opts)
+	if err != nil {
+		s.pushTrayAudit("screen", "capture", false, err.Error())
+		return errTool(err)
+	}
+	s.pushTrayAudit("screen", "capture", true, "")
+	return jsonTool(res)
+}
+
+func (s *Server) callClipboard(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
+	class, title := s.activeWindowMeta(ctx)
+	if name == "clipboard_get" {
+		if s.Policy != nil {
+			if err := s.Policy.CheckClipboard("get", false, class, title); err != nil {
+				s.pushTrayAudit("clipboard", "get", false, err.Error())
+				return errTool(err)
+			}
+		}
+		cfg := s.policyConfig()
+		res, err := runner.Run(ctx, runner.Request{
+			Command:  "wl-paste",
+			Args:     []string{"--no-newline"},
+			MaxBytes: cfg.MaxOutputBytes,
+			MaxLines: cfg.MaxOutputLines,
+		})
+		if err != nil {
+			return errTool(err)
+		}
+		if res.ExitCode != 0 {
+			return errTool(fmt.Errorf("wl-paste exit %d: %s", res.ExitCode, res.Stderr))
+		}
+		s.pushTrayAudit("clipboard", "get", true, "")
+		return okTool(res.Stdout)
+	}
+
+	var args struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
+	if s.Policy != nil {
+		if err := s.Policy.CheckClipboard("set", true, class, title); err != nil {
+			s.pushTrayAudit("clipboard", "set", false, err.Error())
+			return errTool(err)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "wl-copy")
+	cmd.Stdin = strings.NewReader(args.Text)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return errTool(fmt.Errorf("wl-copy failed: %w (%s)", err, strings.TrimSpace(string(out))))
+	}
+	s.pushTrayAudit("clipboard", "set", true, "")
+	return okTool("ok")
 }
 
 func (s *Server) policyConfig() policy.Config {
@@ -590,6 +689,14 @@ func toolDefinitions() []toolDef {
 		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "dry_run": boolProp()}, "combo")},
 		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "dry_run": boolProp()}, "dx", "dy")},
 		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "dry_run": boolProp()})},
+		{
+			Name:        "input_click_at",
+			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click",
+			InputSchema: schema(map[string]any{
+				"x": intProp(), "y": intProp(), "screen_w": intProp(), "screen_h": intProp(),
+				"button": strProp(), "dry_run": boolProp(),
+			}, "x", "y", "screen_w", "screen_h"),
+		},
 		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "dry_run": boolProp()}, "delta")},
 		{
 			Name:        "input_sequence",
@@ -599,6 +706,20 @@ func toolDefinitions() []toolDef {
 				"dry_run": boolProp(),
 			}, "steps"),
 		},
+		{
+			Name:        "screen_capture",
+			Description: "Capture screen/region/active window via grim (JPEG q60 default)",
+			InputSchema: schema(map[string]any{
+				"active_window": boolProp(),
+				"region":        strProp(),
+				"format":        strProp(),
+				"quality":       intProp(),
+				"scale":         numProp(),
+				"output_path":   strProp(),
+			}),
+		},
+		{Name: "clipboard_get", Description: "Read Wayland clipboard via wl-paste", InputSchema: schema(map[string]any{})},
+		{Name: "clipboard_set", Description: "Write Wayland clipboard via wl-copy", InputSchema: schema(map[string]any{"text": strProp()}, "text")},
 		{Name: "cdp_targets", Description: "List Chrome CDP targets", InputSchema: schema(map[string]any{"base_url": strProp(), "verbose": boolProp()})},
 		{Name: "cdp_navigate", Description: "Navigate CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "url": strProp()}, "ws_url", "url")},
 		{Name: "cdp_eval", Description: "Eval JS in CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "expression": strProp()}, "ws_url", "expression")},

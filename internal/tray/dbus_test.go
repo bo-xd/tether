@@ -172,8 +172,8 @@ func TestDBusMenuLayoutSerialization(t *testing.T) {
 	if !ok {
 		t.Fatal("GetLayout(menuPermissions, 1) failed")
 	}
-	if len(permNode.Children) != 6 {
-		t.Fatalf("expected 6 items in Permissions submenu, got %d", len(permNode.Children))
+	if len(permNode.Children) != 7 {
+		t.Fatalf("expected 7 items in Permissions submenu, got %d", len(permNode.Children))
 	}
 
 	// Verify GetGroupProperties filtering.

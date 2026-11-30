@@ -58,3 +58,28 @@ func TestCLIBasicsAndPolicy(t *testing.T) {
 		t.Fatalf("unexpected input dry-run output: %q", out.String())
 	}
 }
+
+func TestCLIInputMoveAbsAndClickAtDryRun(t *testing.T) {
+	ctx := context.Background()
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI(ctx, pm, []string{"input", "--dry-run", "move-abs", "500", "300", "1920", "1080"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("move-abs exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "dry-run: 3 events") {
+		t.Fatalf("unexpected move-abs output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, pm, []string{"input", "--dry-run", "click-at", "500", "300", "1920", "1080", "left"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("click-at exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "dry-run: 7 events") {
+		t.Fatalf("unexpected click-at output: %q", out.String())
+	}
+}

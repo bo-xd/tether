@@ -88,3 +88,34 @@ func TestSequenceDryRun(t *testing.T) {
 		t.Fatalf("expected 17 events, got %d", len(dev.Events))
 	}
 }
+
+func TestMoveAbsAndClickAtDryRun(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-abs", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	if err := dev.MoveAbs(1440, 900, 2880, 1800); err != nil {
+		t.Fatalf("MoveAbs: %v", err)
+	}
+	if len(dev.Events) != 3 {
+		t.Fatalf("expected 3 events, got %d", len(dev.Events))
+	}
+	// 1440/2880 * 32767 = 16383
+	if dev.Events[0].Code != AbsX || dev.Events[0].Value != 16383 {
+		t.Fatalf("unexpected AbsX event: %+v", dev.Events[0])
+	}
+
+	dev.Events = nil
+	if err := dev.ExecuteSequence([]SequenceStep{
+		{Action: "move_abs", X: 100, Y: 200, ScreenW: 1000, ScreenH: 1000},
+		{Action: "click_at", X: 500, Y: 500, ScreenW: 1000, ScreenH: 1000, Button: "right"},
+	}); err != nil {
+		t.Fatalf("ExecuteSequence abs: %v", err)
+	}
+	// move_abs(3) + click_at(3 + 4) = 10
+	if len(dev.Events) != 10 {
+		t.Fatalf("expected 10 events, got %d", len(dev.Events))
+	}
+}

@@ -108,3 +108,34 @@ func TestFilterClients(t *testing.T) {
 		t.Fatalf("unexpected filtered clients: %s", s)
 	}
 }
+
+func TestCheckScreenAndClipboard(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	m, err := LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	if err := m.Update(func(c *Config) { c.ReadOnly = true }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := m.CheckScreen("kitty", "nvim"); err != nil {
+		t.Fatalf("expected CheckScreen allowed in read_only, got %v", err)
+	}
+	if err := m.CheckScreen("1Password", "Vault"); err == nil {
+		t.Fatal("expected CheckScreen blocked for denied window")
+	}
+	if err := m.CheckClipboard("get", false, "kitty", "nvim"); err != nil {
+		t.Fatalf("expected clipboard get allowed in read_only, got %v", err)
+	}
+	if err := m.CheckClipboard("set", true, "kitty", "nvim"); err == nil {
+		t.Fatal("expected clipboard set blocked in read_only")
+	}
+
+	if err := m.Update(func(c *Config) { c.AllowScreen = false }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := m.CheckScreen("kitty", "nvim"); err == nil {
+		t.Fatal("expected CheckScreen blocked when allow_screen=false")
+	}
+}

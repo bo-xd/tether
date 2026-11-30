@@ -21,6 +21,7 @@ type Config struct {
 	AllowHypr          bool     `json:"allow_hypr"`
 	AllowUinput        bool     `json:"allow_uinput"`
 	AllowCDP           bool     `json:"allow_cdp"`
+	AllowScreen        bool     `json:"allow_screen"`
 	ExecDenyPatterns   []string `json:"exec_deny_patterns"`
 	PathDenyPatterns   []string `json:"path_deny_patterns"`
 	WindowDenyPatterns []string `json:"window_deny_patterns"`
@@ -40,6 +41,7 @@ func DefaultConfig() Config {
 		AllowHypr:   true,
 		AllowUinput: true,
 		AllowCDP:    true,
+		AllowScreen: true,
 		ExecDenyPatterns: []string{
 			"rm -rf",
 			"sudo",
@@ -395,6 +397,39 @@ func (m *Manager) CheckCDP(action, targetURL string, isMutation bool) error {
 		}
 	}
 	m.RecordAudit("cdp", action, true, "")
+	return nil
+}
+
+// CheckScreen verifies whether screen capture is permitted (allowed in read_only,
+// blocked when paused, allow_screen=false, or active window is denied).
+func (m *Manager) CheckScreen(activeClass, activeTitle string) error {
+	cfg := m.Config()
+	if cfg.Paused {
+		return m.deny("screen", "capture", "ai-control is paused")
+	}
+	if !cfg.AllowScreen {
+		return m.deny("screen", "capture", "screen capture is disabled by policy")
+	}
+	if m.IsWindowDenied(activeClass, activeTitle) {
+		return m.deny("screen", "capture", fmt.Sprintf("active window %q is restricted", activeClass))
+	}
+	m.RecordAudit("screen", "capture", true, "")
+	return nil
+}
+
+// CheckClipboard verifies whether clipboard read/write is permitted.
+func (m *Manager) CheckClipboard(action string, isWrite bool, activeClass, activeTitle string) error {
+	cfg := m.Config()
+	if cfg.Paused {
+		return m.deny("clipboard", action, "ai-control is paused")
+	}
+	if isWrite && cfg.ReadOnly {
+		return m.deny("clipboard", action, "read-only mode blocks clipboard write")
+	}
+	if m.IsWindowDenied(activeClass, activeTitle) {
+		return m.deny("clipboard", action, fmt.Sprintf("active window %q is restricted", activeClass))
+	}
+	m.RecordAudit("clipboard", action, true, "")
 	return nil
 }
 

@@ -283,15 +283,48 @@ func (d *Device) MoveRel(dx, dy int32) error {
 	return d.sync()
 }
 
-// MoveAbs moves the mouse cursor to normalized coordinates (0..32767).
-func (d *Device) MoveAbs(x, y int32) error {
-	if err := d.emit(EvAbs, AbsX, x); err != nil {
+// MoveAbs moves the mouse cursor to pixel coordinates (x, y) scaled to 0..32767
+// using screen dimensions (screenW, screenH). If screenW or screenH <= 0, x/y are used directly.
+func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
+	ax := scaleAbs(x, screenW)
+	ay := scaleAbs(y, screenH)
+	if err := d.emit(EvAbs, AbsX, ax); err != nil {
 		return err
 	}
-	if err := d.emit(EvAbs, AbsY, y); err != nil {
+	if err := d.emit(EvAbs, AbsY, ay); err != nil {
 		return err
 	}
 	return d.sync()
+}
+
+// ClickAt moves the cursor to (x, y) on a (screenW x screenH) display and clicks button.
+func (d *Device) ClickAt(x, y, screenW, screenH int32, button string) error {
+	if err := d.MoveAbs(x, y, screenW, screenH); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		time.Sleep(15 * time.Millisecond)
+	}
+	return d.Click(button)
+}
+
+func scaleAbs(v, max int32) int32 {
+	if max <= 0 {
+		if v < 0 {
+			return 0
+		}
+		if v > 32767 {
+			return 32767
+		}
+		return v
+	}
+	if v < 0 {
+		v = 0
+	}
+	if v > max {
+		v = max
+	}
+	return int32((int64(v) * 32767) / int64(max))
 }
 
 // Click presses and releases a mouse button ("left", "right", or "middle").
@@ -329,11 +362,15 @@ func (d *Device) Scroll(delta int32) error {
 
 // SequenceStep represents a single step in a batched input sequence.
 type SequenceStep struct {
-	Action  string `json:"action"` // type, key, move, click, scroll, sleep_ms
+	Action  string `json:"action"` // type, key, move, move_abs, click, click_at, scroll, sleep_ms
 	Text    string `json:"text,omitempty"`
 	Combo   string `json:"combo,omitempty"`
 	DX      int32  `json:"dx,omitempty"`
 	DY      int32  `json:"dy,omitempty"`
+	X       int32  `json:"x,omitempty"`
+	Y       int32  `json:"y,omitempty"`
+	ScreenW int32  `json:"screen_w,omitempty"`
+	ScreenH int32  `json:"screen_h,omitempty"`
 	Button  string `json:"button,omitempty"`
 	Delta   int32  `json:"delta,omitempty"`
 	SleepMs int    `json:"sleep_ms,omitempty"`
@@ -355,9 +392,17 @@ func (d *Device) ExecuteSequence(steps []SequenceStep) error {
 			if err := d.MoveRel(s.DX, s.DY); err != nil {
 				return fmt.Errorf("step %d (move): %w", i, err)
 			}
+		case "move_abs":
+			if err := d.MoveAbs(s.X, s.Y, s.ScreenW, s.ScreenH); err != nil {
+				return fmt.Errorf("step %d (move_abs): %w", i, err)
+			}
 		case "click":
 			if err := d.Click(s.Button); err != nil {
 				return fmt.Errorf("step %d (click): %w", i, err)
+			}
+		case "click_at":
+			if err := d.ClickAt(s.X, s.Y, s.ScreenW, s.ScreenH, s.Button); err != nil {
+				return fmt.Errorf("step %d (click_at): %w", i, err)
 			}
 		case "scroll":
 			if err := d.Scroll(s.Delta); err != nil {

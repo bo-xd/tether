@@ -24,7 +24,8 @@ func TestMCPRoundTripAndPolicy(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"command":"echo","args":["mcp_ok"]}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"command":"sudo rm -rf /"}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"input_sequence","arguments":{"steps":[{"action":"type","text":"ab"},{"action":"click","button":"left"}],"dry_run":true}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"input_click_at","arguments":{"x":100,"y":200,"screen_w":1920,"screen_h":1080,"dry_run":true}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -35,15 +36,15 @@ func TestMCPRoundTripAndPolicy(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 6 {
-		t.Fatalf("expected 6 responses, got %d:\n%s", len(lines), out.String())
+	if len(lines) != 7 {
+		t.Fatalf("expected 7 responses, got %d:\n%s", len(lines), out.String())
 	}
 
 	var initResp rpcResponse
 	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil || initResp.Error != nil {
 		t.Fatalf("initialize error: %v, %s", err, lines[0])
 	}
-	if !strings.Contains(lines[1], `"input_sequence"`) || !strings.Contains(lines[1], `"cdp_dom_summary"`) {
+	if !strings.Contains(lines[1], `"input_sequence"`) || !strings.Contains(lines[1], `"cdp_dom_summary"`) || !strings.Contains(lines[1], `"screen_capture"`) || !strings.Contains(lines[1], `"clipboard_get"`) {
 		t.Fatalf("tools/list missing new tools: %s", lines[1])
 	}
 	if !strings.Contains(lines[2], "mcp_ok") {
@@ -55,8 +56,11 @@ func TestMCPRoundTripAndPolicy(t *testing.T) {
 	if !strings.Contains(lines[4], `\"dry_run\":true`) || !strings.Contains(lines[4], `\"events\":12`) {
 		t.Fatalf("input_sequence dry_run unexpected: %s", lines[4])
 	}
-	if !strings.Contains(lines[5], `"isError":true`) {
-		t.Fatalf("expected isError:true for unknown tool: %s", lines[5])
+	if !strings.Contains(lines[5], `\"dry_run\":true`) || !strings.Contains(lines[5], `\"events\":7`) {
+		t.Fatalf("input_click_at dry_run unexpected: %s", lines[5])
+	}
+	if !strings.Contains(lines[6], `"isError":true`) {
+		t.Fatalf("expected isError:true for unknown tool: %s", lines[6])
 	}
 }
 

@@ -1,0 +1,73 @@
+package screen
+
+import (
+	"bytes"
+	"context"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func makeTestPNG(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 128, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func TestCaptureJPEGScaleAndRegion(t *testing.T) {
+	var gotRegion string
+	outFile := filepath.Join(t.TempDir(), "shot.jpg")
+
+	res, err := Capture(context.Background(), Options{
+		ActiveWindow: true,
+		Scale:        0.5,
+		OutputPath:   outFile,
+		ActiveRegionFunc: func(ctx context.Context) (string, error) {
+			return "10,20 200x100", nil
+		},
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			gotRegion = region
+			return makeTestPNG(200, 100), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if gotRegion != "10,20 200x100" {
+		t.Fatalf("expected region '10,20 200x100', got %q", gotRegion)
+	}
+	if res.Format != "jpeg" || res.Width != 100 || res.Height != 50 {
+		t.Fatalf("unexpected result: format=%s %dx%d", res.Format, res.Width, res.Height)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(res.Data)); err != nil {
+		t.Fatalf("invalid jpeg output: %v", err)
+	}
+	if info, err := os.Stat(outFile); err != nil || info.Size() == 0 {
+		t.Fatalf("output file missing or empty: %v", err)
+	}
+}
+
+func TestCapturePNG(t *testing.T) {
+	res, err := Capture(context.Background(), Options{
+		Format: "png",
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(64, 32), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture PNG failed: %v", err)
+	}
+	if res.Format != "png" || res.Width != 64 || res.Height != 32 {
+		t.Fatalf("unexpected PNG result: %+v", res)
+	}
+}

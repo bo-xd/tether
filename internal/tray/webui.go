@@ -144,6 +144,7 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 			c.AllowHypr = incoming.AllowHypr
 			c.AllowUinput = incoming.AllowUinput
 			c.AllowCDP = incoming.AllowCDP
+			c.AllowScreen = incoming.AllowScreen
 			c.ExecDenyPatterns = incoming.ExecDenyPatterns
 			c.PathDenyPatterns = incoming.PathDenyPatterns
 			c.WindowDenyPatterns = incoming.WindowDenyPatterns
@@ -261,6 +262,7 @@ const webUIHTML = `<!DOCTYPE html>
       <label class="toggle"><input type="checkbox" id="allow_hypr"> Allow Hyprland</label>
       <label class="toggle"><input type="checkbox" id="allow_uinput"> Allow Input (uinput)</label>
       <label class="toggle"><input type="checkbox" id="allow_cdp"> Allow Browser (CDP)</label>
+      <label class="toggle"><input type="checkbox" id="allow_screen"> Allow Screen Capture</label>
     </div>
   </div>
 
@@ -301,7 +303,7 @@ const lines = id => document.getElementById(id).value.split('\n').map(s => s.tri
 const setLines = (id, arr) => document.getElementById(id).value = (arr || []).join('\n');
 
 function applyCfg(c) {
-  ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp'].forEach(k => {
+  ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen'].forEach(k => {
     document.getElementById(k).checked = !!c[k];
   });
   setLines('exec_deny_patterns', c.exec_deny_patterns);
@@ -325,6 +327,7 @@ async function saveCfg() {
     allow_hypr: document.getElementById('allow_hypr').checked,
     allow_uinput: document.getElementById('allow_uinput').checked,
     allow_cdp: document.getElementById('allow_cdp').checked,
+    allow_screen: document.getElementById('allow_screen').checked,
     exec_deny_patterns: lines('exec_deny_patterns'),
     path_deny_patterns: lines('path_deny_patterns'),
     window_deny_patterns: lines('window_deny_patterns'),

@@ -38,6 +38,7 @@ const (
 	menuPermCDP     int32 = 74
 	menuPermSep     int32 = 75
 	menuPermRO      int32 = 76
+	menuPermScreen  int32 = 77
 	menuSep3        int32 = 8
 	menuSettings    int32 = 9
 	menuReload      int32 = 10
@@ -53,6 +54,7 @@ type State struct {
 	AllowHypr      bool
 	AllowUinput    bool
 	AllowCDP       bool
+	AllowScreen    bool
 	LastTool       string
 	LastActionTime time.Time
 	WebUIURL       string
@@ -464,6 +466,10 @@ func (t *Tray) handleMenuEvent(id int32, eventID string) {
 		if cb.OnTogglePermission != nil {
 			go cb.OnTogglePermission("cdp")
 		}
+	case menuPermScreen:
+		if cb.OnTogglePermission != nil {
+			go cb.OnTogglePermission("screen")
+		}
 	case menuPermRO:
 		if cb.OnTogglePermission != nil {
 			go cb.OnTogglePermission("read_only")
@@ -528,6 +534,7 @@ func menuChildrenIDs(id int32) []int32 {
 			menuPermHypr,
 			menuPermUinput,
 			menuPermCDP,
+			menuPermScreen,
 			menuPermSep,
 			menuPermRO,
 		}
@@ -617,6 +624,8 @@ func menuItemProps(st State, id int32, propNames []string) (map[string]Variant, 
 		all = checkmarkProps("Allow Input (uinput)", st.AllowUinput)
 	case menuPermCDP:
 		all = checkmarkProps("Allow Browser (CDP)", st.AllowCDP)
+	case menuPermScreen:
+		all = checkmarkProps("Allow Screen Capture", st.AllowScreen)
 	case menuPermRO:
 		all = checkmarkProps("Read-Only Mode", st.ReadOnly)
 	case menuSettings:

@@ -63,6 +63,7 @@ func TestWebUITokenAuthAndConfigSave(t *testing.T) {
 	updated.Paused = true
 	updated.ReadOnly = true
 	updated.AllowExec = false
+	updated.AllowScreen = false
 	updated.MaxOutputBytes = 2048
 	updated.MaxOutputLines = 50
 	payload, _ := json.Marshal(updated)
@@ -79,7 +80,7 @@ func TestWebUITokenAuthAndConfigSave(t *testing.T) {
 	}
 
 	gotCfg := mgr.Config()
-	if !gotCfg.Paused || !gotCfg.ReadOnly || gotCfg.AllowExec || gotCfg.MaxOutputBytes != 2048 {
+	if !gotCfg.Paused || !gotCfg.ReadOnly || gotCfg.AllowExec || gotCfg.AllowScreen || gotCfg.MaxOutputBytes != 2048 {
 		t.Fatalf("unexpected persisted config: %+v", gotCfg)
 	}
 

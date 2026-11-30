@@ -18,6 +18,7 @@ import (
 	"ai-control/internal/mcp"
 	"ai-control/internal/policy"
 	"ai-control/internal/runner"
+	"ai-control/internal/screen"
 	"ai-control/internal/tray"
 	"ai-control/internal/uinput"
 )
@@ -57,6 +58,8 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 		return cmdHypr(ctx, pm, args[1:], stdout, stderr)
 	case "input":
 		return cmdInput(ctx, pm, args[1:], stdout, stderr)
+	case "screen":
+		return cmdScreen(ctx, pm, args[1:], stdout, stderr)
 	case "cdp":
 		return cmdCDP(ctx, pm, args[1:], stdout, stderr)
 	case "mcp":
@@ -88,7 +91,8 @@ Usage:
 Commands:
   run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell, --full-output)
   hypr    Hyprland IPC (--verbose, workspaces, clients, activewindow, monitors, dispatch <args...>)
-  input   Virtual keyboard/mouse via /dev/uinput (--dry-run, type, key, move, click, scroll)
+  input   Virtual keyboard/mouse via /dev/uinput (--dry-run, type, key, move, move-abs, click, click-at, scroll)
+  screen  Capture screen/region/active window via grim (--active-window, --region, --format, --quality, --scale, --output, --base64)
   cdp     Chrome DevTools Protocol (--port 9222, --verbose, version, targets, navigate, eval, dom-summary, screenshot)
   mcp     Start stdio JSON-RPC 2.0 MCP server (policy-enforced)
   tray    Start system tray + local settings WebUI + control socket daemon
@@ -287,12 +291,44 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 			return 2
 		}
 		err = dev.MoveRel(int32(dx), int32(dy))
+	case "move-abs":
+		if len(rest) < 5 {
+			fmt.Fprintln(stderr, "input move-abs: expected <x> <y> <w> <h>")
+			return 2
+		}
+		x, ex := strconv.ParseInt(rest[1], 10, 32)
+		y, ey := strconv.ParseInt(rest[2], 10, 32)
+		w, ew := strconv.ParseInt(rest[3], 10, 32)
+		h, eh := strconv.ParseInt(rest[4], 10, 32)
+		if ex != nil || ey != nil || ew != nil || eh != nil {
+			fmt.Fprintln(stderr, "input move-abs: x, y, w, h must be integers")
+			return 2
+		}
+		err = dev.MoveAbs(int32(x), int32(y), int32(w), int32(h))
 	case "click":
 		btn := "left"
 		if len(rest) >= 2 {
 			btn = rest[1]
 		}
 		err = dev.Click(btn)
+	case "click-at":
+		if len(rest) < 5 {
+			fmt.Fprintln(stderr, "input click-at: expected <x> <y> <w> <h> [button]")
+			return 2
+		}
+		x, ex := strconv.ParseInt(rest[1], 10, 32)
+		y, ey := strconv.ParseInt(rest[2], 10, 32)
+		w, ew := strconv.ParseInt(rest[3], 10, 32)
+		h, eh := strconv.ParseInt(rest[4], 10, 32)
+		if ex != nil || ey != nil || ew != nil || eh != nil {
+			fmt.Fprintln(stderr, "input click-at: x, y, w, h must be integers")
+			return 2
+		}
+		btn := "left"
+		if len(rest) >= 6 {
+			btn = rest[5]
+		}
+		err = dev.ClickAt(int32(x), int32(y), int32(w), int32(h), btn)
 	case "scroll":
 		if len(rest) < 2 {
 			fmt.Fprintln(stderr, "input scroll: expected <delta>")
@@ -488,4 +524,67 @@ func checkActiveWindowCLI(ctx context.Context, pm *policy.Manager) error {
 		return fmt.Errorf("policy denied: active window %q is restricted", win.Class)
 	}
 	return nil
+}
+
+func cmdScreen(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("screen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	activeWin := fs.Bool("active-window", false, "capture active Hyprland window")
+	region := fs.String("region", "", "region 'x,y wxh'")
+	format := fs.String("format", "jpeg", "image format (jpeg|png)")
+	quality := fs.Int("quality", 60, "JPEG quality (1-100)")
+	scale := fs.Float64("scale", 1.0, "scale factor (e.g. 0.5)")
+	output := fs.String("output", "", "write image to file path")
+	b64Out := fs.Bool("base64", false, "print JSON with base64 image data")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if pm != nil {
+		class, title := activeWindowMetaCLI(ctx)
+		if err := pm.CheckScreen(class, title); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+	}
+
+	res, err := screen.Capture(ctx, screen.Options{
+		ActiveWindow: *activeWin,
+		Region:       *region,
+		Format:       *format,
+		Quality:      *quality,
+		Scale:        *scale,
+		OutputPath:   *output,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
+	}
+
+	if *b64Out || *output == "" {
+		if !*b64Out {
+			res.Base64 = ""
+		}
+		_ = json.NewEncoder(stdout).Encode(res)
+	} else {
+		fmt.Fprintf(stdout, "saved %s (%dx%d, %s, %d bytes)\n", *output, res.Width, res.Height, res.Format, res.Bytes)
+	}
+	return 0
+}
+
+func activeWindowMetaCLI(ctx context.Context) (string, string) {
+	c, err := hypr.NewClient()
+	if err != nil {
+		return "", ""
+	}
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return "", ""
+	}
+	var win struct {
+		Class string `json:"class"`
+		Title string `json:"title"`
+	}
+	_ = json.Unmarshal(raw, &win)
+	return win.Class, win.Title
 }
