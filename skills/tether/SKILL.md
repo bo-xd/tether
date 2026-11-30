@@ -41,10 +41,9 @@ Notes:
 
 ## Autonomous GUI Loop
 
-1. Inspect state: `hypr_activewindow` / `hypr_clients`, or `screen_capture` (`active_window: true`, `scale: 0.5`).
-2. Verify focus before input: Confirm `hypr_activewindow` is the intended window on the expected monitor, and pass `--expect-window <substr>` (CLI) or `expect_window` (MCP) so `tether` aborts automatically if focus changes or the window isn't present.
-3. Act one step at a time: Never chain blind multi-step `click-at` / `type` shell scripts without re-checking `hypr_activewindow` or `screen_capture` between steps.
-4. Verify: Re-check `hypr_activewindow`, `screen_capture`, or `clipboard_get`.
+1. **Ground once**: Check `hypr_activewindow` / `hypr_clients`. If CDP is open, use `cdp_dom_summary`; otherwise take **1** `screen_capture` (`active_window: true`, `scale: 0.5`) to read all coordinates on the current screen.
+2. **Batch same-screen actions**: Execute all clicks/typing on that screen together (`input_sequence` or `&&`-chained `tether input` calls), always passing `--expect-window <substr>` / `expect_window` so `tether` aborts immediately if focus changes. Do **not** re-screenshot between fields on the same view.
+3. **Verify once**: Take **1** `screen_capture` (or check `hypr_activewindow` / `clipboard_get`) after submitting, navigating, or when the UI layout changes.
 
 ## Real Browser Workflow (Portable)
 
