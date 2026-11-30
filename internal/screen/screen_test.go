@@ -88,3 +88,29 @@ func TestCaptureIgnoresInfScale(t *testing.T) {
 		t.Fatalf("expected 40x20 when scale is +Inf, got %dx%d", res.Width, res.Height)
 	}
 }
+
+func TestCaptureNaNScaleAndUnsupportedFormat(t *testing.T) {
+	res, err := Capture(context.Background(), Options{
+		Format: "png",
+		Scale:  math.NaN(),
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(32, 16), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if res.Width != 32 || res.Height != 16 {
+		t.Fatalf("expected 32x16 when scale is NaN, got %dx%d", res.Width, res.Height)
+	}
+
+	_, err = Capture(context.Background(), Options{
+		Format: "webp",
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(16, 16), nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for unsupported format")
+	}
+}

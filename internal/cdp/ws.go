@@ -35,6 +35,9 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	if u.Scheme != "ws" {
 		return nil, fmt.Errorf("cdp/ws: unsupported scheme %q (expected ws)", u.Scheme)
 	}
+	if u.Hostname() == "" {
+		return nil, errors.New("cdp/ws: missing host")
+	}
 	host := u.Host
 	if u.Port() == "" {
 		host = net.JoinHostPort(u.Hostname(), "80")
@@ -47,8 +50,16 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
-		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
+	handshakeDone := make(chan struct{})
+	defer close(handshakeDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-handshakeDone:
+		}
+	}()
 
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -89,6 +100,11 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		_ = conn.Close()
 		return nil, errors.New("cdp/ws: invalid Sec-WebSocket-Accept")
 	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
 
 	return &WSConn{conn: conn, br: br}, nil
 }
@@ -223,5 +239,8 @@ func (w *WSConn) readFrame() (bool, byte, []byte, error) {
 
 // Close closes the underlying TCP connection.
 func (w *WSConn) Close() error {
+	if w == nil || w.conn == nil {
+		return nil
+	}
 	return w.conn.Close()
 }

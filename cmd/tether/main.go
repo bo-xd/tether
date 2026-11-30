@@ -217,11 +217,6 @@ func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 		fmt.Fprintln(stderr, "hypr: missing subcommand (workspaces|clients|activewindow|monitors|dispatch)")
 		return 2
 	}
-	c, err := hypr.NewClient()
-	if err != nil {
-		fmt.Fprintf(stderr, "%v\n", err)
-		return 1
-	}
 	switch rest[0] {
 	case "workspaces", "clients", "activewindow", "monitors":
 		if pm != nil {
@@ -229,6 +224,11 @@ func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
 			}
+		}
+		c, err := hypr.NewClient()
+		if err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
 		}
 		raw, err := c.QueryCompact(ctx, rest[0], *verbose)
 		if err != nil {
@@ -262,6 +262,11 @@ func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
 			}
+		}
+		c, err := hypr.NewClient()
+		if err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
 		}
 		if err := c.Dispatch(ctx, rest[1], rest[2:]...); err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
@@ -518,6 +523,10 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 	port := fs.Int("port", 9222, "Chrome remote debugging port")
 	verbose := fs.Bool("verbose", false, "include non-page targets")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *port <= 0 || *port > 65535 {
+		fmt.Fprintf(stderr, "cdp: invalid port %d\n", *port)
 		return 2
 	}
 	rest := fs.Args()

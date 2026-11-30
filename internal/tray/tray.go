@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -451,7 +452,8 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 	needWin := req.ActiveWindow
 	needBounds := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ScreenW <= 0 || req.ScreenH <= 0)
 	for _, s := range req.Steps {
-		if s.Action == "move_abs" || s.Action == "click_at" {
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		if act == "move_abs" || act == "click_at" {
 			if s.ActiveWindow {
 				needWin = true
 			}
@@ -495,7 +497,8 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 	}
 	for i := range req.Steps {
 		s := &req.Steps[i]
-		if s.Action != "move_abs" && s.Action != "click_at" {
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		if act != "move_abs" && act != "click_at" {
 			continue
 		}
 		if req.ActiveWindow || s.ActiveWindow {

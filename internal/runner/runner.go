@@ -69,7 +69,9 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
 		}
 		return nil
 	}
@@ -104,13 +106,12 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		DurationMs: elapsed.Milliseconds(),
 	}
 
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		res.TimedOut = true
-		res.ExitCode = -1
-		return res, runCtx.Err()
-	}
-
 	if err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+			res.ExitCode = -1
+			return res, runCtx.Err()
+		}
 		if runCtx.Err() != nil {
 			res.ExitCode = -1
 			return res, runCtx.Err()

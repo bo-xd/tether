@@ -276,6 +276,9 @@ func (d *Device) pasteRune(r rune) error {
 // ASCII characters in charToKey are typed via evdev key events; unsupported runes
 // fall back to clipboard paste via wl-copy + ctrl+v.
 func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
+	if !d.DryRun && d.file == nil {
+		return fmt.Errorf("uinput: device is closed")
+	}
 	if delayMs < 0 {
 		delayMs = 0
 	}

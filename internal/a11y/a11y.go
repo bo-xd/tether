@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"tether/internal/tray"
 )
@@ -85,7 +86,7 @@ func isInterestingNode(role, name string, w, h int32) bool {
 
 // closeOnCancel closes c if ctx is cancelled before the returned stop function is called.
 func closeOnCancel(ctx context.Context, c io.Closer) func() {
-	if ctx.Done() == nil {
+	if ctx == nil || ctx.Done() == nil || c == nil {
 		return func() {}
 	}
 	done := make(chan struct{})
@@ -98,8 +99,11 @@ func closeOnCancel(ctx context.Context, c io.Closer) func() {
 		case <-done:
 		}
 	}()
+	var once sync.Once
 	return func() {
-		close(done)
+		once.Do(func() {
+			close(done)
+		})
 		<-exited
 	}
 }
@@ -223,6 +227,9 @@ func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref acces
 		}
 	}
 
+	if depth >= opts.MaxDepth {
+		return
+	}
 	children, err := getChildren(bus, ref.Dest, ref.Path)
 	if err != nil {
 		return

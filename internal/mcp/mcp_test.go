@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,5 +97,78 @@ func TestImageToolResult(t *testing.T) {
 	}
 	if res.Content[1].Data != "AQID" || res.Content[1].MimeType != "image/jpeg" {
 		t.Fatalf("unexpected image item: %+v", res.Content[1])
+	}
+}
+
+func TestMCPMalformedArgumentsRejected(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+
+	// All optional-arg handlers must reject malformed JSON or wrong field types
+	// rather than silently ignoring them.
+	cases := []struct {
+		name string
+		args json.RawMessage
+	}{
+		{"hypr_workspaces", json.RawMessage(`{"verbose":"not_a_bool"}`)},
+		{"hypr_clients", json.RawMessage(`{bad`)},
+		{"cdp_targets", json.RawMessage(`{"verbose":123}`)},
+		{"cdp_targets", json.RawMessage(`{bad`)},
+		{"a11y_tree", json.RawMessage(`{"max_depth":"ten"}`)},
+		{"a11y_tree", json.RawMessage(`{bad`)},
+		{"cdp_dom_summary", json.RawMessage(`{"target_id":123}`)},
+		{"screen_capture", json.RawMessage(`{"quality":"high"}`)},
+		{"input_click", json.RawMessage(`{"button":123}`)},
+		{"clipboard_get", json.RawMessage(`{bad`)},
+	}
+
+	for _, tc := range cases {
+		res := srv.callTool(context.Background(), toolCallParams{
+			Name:      tc.name,
+			Arguments: tc.args,
+		})
+		if !res.IsError {
+			t.Fatalf("%s with %s: expected IsError=true, got %+v", tc.name, string(tc.args), res)
+		}
+	}
+}
+
+func TestMCPCDPTargetsAndOmittedArgs(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	cdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/list":
+			_, _ = w.Write([]byte(`[{"id":"p1","title":"Tab","type":"page","url":"https://example.com","webSocketDebuggerUrl":""}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdpSrv.Close()
+
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+	srv.CDPBaseURL = cdpSrv.URL
+
+	// cdp_targets with omitted arguments should succeed.
+	res := srv.callTool(context.Background(), toolCallParams{Name: "cdp_targets"})
+	if res.IsError {
+		t.Fatalf("cdp_targets with omitted args failed: %+v", res)
+	}
+	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, `"id":"p1"`) {
+		t.Fatalf("unexpected cdp_targets output: %+v", res)
+	}
+
+	// cdp_dom_summary with omitted arguments should proceed to target resolution (not fail JSON unmarshal).
+	res = srv.callTool(context.Background(), toolCallParams{Name: "cdp_dom_summary"})
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "no websocket debugger url") {
+		t.Fatalf("expected target resolution error (no websocket debugger url), got: %+v", res)
 	}
 }

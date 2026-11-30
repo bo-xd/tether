@@ -93,9 +93,14 @@ func TestCloseOnCancel(t *testing.T) {
 	mc2 := &mockCloser{}
 	stop2 := closeOnCancel(ctx2, mc2)
 	stop2()
+	stop2() // idempotent
 	cancel2()
 	time.Sleep(10 * time.Millisecond)
 	if mc2.closed.Load() {
 		t.Fatal("expected closer not to be closed after stop()")
 	}
+
+	// Nil context and nil closer should not panic.
+	closeOnCancel(nil, nil)()
+	closeOnCancel(context.Background(), nil)()
 }

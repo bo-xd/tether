@@ -233,3 +233,135 @@ func TestResolveTarget(t *testing.T) {
 		t.Fatal("expected error for nonexistent target")
 	}
 }
+
+func TestDialWSEdgeCases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	// Unsupported scheme.
+	if _, err := DialWS(ctx, "http://127.0.0.1:9222/ws"); err == nil {
+		t.Fatal("expected error for http scheme")
+	}
+
+	// Missing host.
+	if _, err := DialWS(ctx, "ws:///devtools/page/1"); err == nil {
+		t.Fatal("expected error for missing host")
+	}
+
+	// Non-101 status and invalid Sec-WebSocket-Accept.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad-status":
+			http.Error(w, "nope", http.StatusBadRequest)
+		case "/bad-accept":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n")
+			_ = rw.Flush()
+		case "/hang":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// Hold connection open without sending HTTP response.
+			time.Sleep(500 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	wsBase := "ws://" + strings.TrimPrefix(srv.URL, "http://")
+
+	if _, err := DialWS(ctx, wsBase+"/bad-status"); err == nil {
+		t.Fatal("expected error for non-101 status")
+	}
+	if _, err := DialWS(ctx, wsBase+"/bad-accept"); err == nil || !strings.Contains(err.Error(), "Sec-WebSocket-Accept") {
+		t.Fatalf("expected invalid Sec-WebSocket-Accept error, got: %v", err)
+	}
+
+	// Context cancellation during handshake must unblock promptly.
+	cancelCtx, cancelNow := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelNow()
+	if _, err := DialWS(cancelCtx, wsBase+"/hang"); err == nil {
+		t.Fatal("expected error when context cancels during handshake")
+	}
+}
+
+func TestConnCloseAndReadLoopEdgeCases(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", computeAccept(key))
+		_ = rw.Flush()
+
+		switch r.URL.Path {
+		case "/events-and-close":
+			// Send an unsolicited event (no id), then read 1 request and reply, then close.
+			_ = writeServerTextFrame(conn, []byte(`{"method":"Page.loadEventFired","params":{}}`))
+			data, opcode, err := readClientFrame(rw.Reader)
+			if err != nil || opcode == 0x8 {
+				return
+			}
+			var req rpcRequest
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			respBytes, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"ok": true}})
+			_ = writeServerTextFrame(conn, respBytes)
+
+			// Wait for next request, then abruptly close without replying.
+			_, _, _ = readClientFrame(rw.Reader)
+		}
+	}))
+	defer srv.Close()
+
+	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://") + "/events-and-close"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	conn, err := Connect(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// First call should ignore unsolicited event and resolve normally.
+	res, err := conn.Call(ctx, "Test.ping", nil)
+	if err != nil || !strings.Contains(string(res), `"ok":true`) {
+		t.Fatalf("Call failed: %v, %s", err, res)
+	}
+
+	// Second call: server closes connection instead of replying -> must return closed error.
+	if _, err := conn.Call(ctx, "Test.hangThenClose", nil); err == nil {
+		t.Fatal("expected error when server closes mid-call")
+	}
+
+	// Close() must be idempotent and subsequent Call() must fail cleanly.
+	if err := conn.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := conn.Call(ctx, "Test.afterClose", nil); err == nil {
+		t.Fatal("expected error calling after Close()")
+	}
+}

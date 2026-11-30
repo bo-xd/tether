@@ -127,6 +127,7 @@ type Conn struct {
 	mu      sync.Mutex
 	pending map[int64]chan rpcResponse
 	closed  chan struct{}
+	closing bool
 }
 
 type rpcRequest struct {
@@ -197,6 +198,16 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	ch := make(chan rpcResponse, 1)
 
 	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("cdp: connection closed waiting for %s", method)
+	}
+	select {
+	case <-c.closed:
+		c.mu.Unlock()
+		return nil, fmt.Errorf("cdp: connection closed waiting for %s", method)
+	default:
+	}
 	c.pending[id] = ch
 	c.mu.Unlock()
 
@@ -386,5 +397,15 @@ func (c *Conn) DispatchKey(ctx context.Context, eventType, text string) error {
 
 // Close closes the CDP WebSocket connection.
 func (c *Conn) Close() error {
+	if c == nil || c.ws == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closing = true
+	c.mu.Unlock()
 	return c.ws.Close()
 }

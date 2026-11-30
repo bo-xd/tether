@@ -157,3 +157,13 @@ func TestTruncateHeadTailUTF8Safe(t *testing.T) {
 		t.Fatalf("unexpected truncated output: %q", out)
 	}
 }
+
+func TestRunEmptyCommand(t *testing.T) {
+	res, err := Run(context.Background(), Request{})
+	if err == nil {
+		t.Fatal("expected error for empty command")
+	}
+	if res.ExitCode != -1 {
+		t.Fatalf("expected ExitCode -1, got %d", res.ExitCode)
+	}
+}

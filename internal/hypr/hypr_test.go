@@ -106,7 +106,9 @@ func TestTranslateDispatcher(t *testing.T) {
 		{"exec", []string{"kitty", "--single-instance"}, `hl.dsp.exec_cmd("kitty --single-instance")`},
 		{"workspace", []string{"3"}, "hl.dsp.focus({ workspace = 3 })"},
 		{"workspace", []string{"+1"}, `hl.dsp.focus({ workspace = "+1" })`},
+		{"workspace", []string{"-1"}, `hl.dsp.focus({ workspace = "-1" })`},
 		{"movetoworkspace", []string{"+1"}, `hl.dsp.window.move({ workspace = "+1" })`},
+		{"movetoworkspace", []string{"-1"}, `hl.dsp.window.move({ workspace = "-1" })`},
 		{"killactive", nil, "hl.dsp.window.close()"},
 		{"fullscreen", nil, "hl.dsp.window.fullscreen()"},
 		{"togglefloating", nil, "hl.dsp.window.float()"},
@@ -234,5 +236,42 @@ func TestSubscribeEventsNilHandler(t *testing.T) {
 	c := &Client{EventSocketPath: "/tmp/nonexistent.sock"}
 	if err := c.SubscribeEvents(context.Background(), nil); err == nil {
 		t.Fatal("expected error for nil handler")
+	}
+}
+
+func TestSubscribeEventsStopsImmediatelyOnCancelAndSkipsEmptyLines(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), ".socket2.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "\nworkspace>>1\nworkspace>>2\nworkspace>>3\n")
+	}()
+
+	c := &Client{EventSocketPath: sockPath}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var got []Event
+	err = c.SubscribeEvents(ctx, func(ev Event) error {
+		got = append(got, ev)
+		if len(got) == 1 {
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "workspace" || got[0].Data != "1" {
+		t.Fatalf("expected only first non-empty event before cancel, got %+v", got)
 	}
 }

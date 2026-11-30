@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -91,5 +94,116 @@ func TestCLIInputMoveAbsAndClickAtDryRun(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "dry-run:") {
 		t.Fatalf("unexpected sequence output: %q", out.String())
+	}
+}
+
+func TestCLIArgAndFlagEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		stdin    string
+		wantCode int
+		wantErr  string
+	}{
+		{"no args", nil, "", 0, ""},
+		{"unknown subcommand", []string{"bogus"}, "", 2, "unknown subcommand"},
+		{"run missing cmd", []string{"run"}, "", 2, "missing command"},
+		{"run bad flag", []string{"run", "--no-such-flag"}, "", 2, ""},
+		{"hypr missing subcmd", []string{"hypr"}, "", 2, "missing subcommand"},
+		{"hypr unknown subcmd", []string{"hypr", "bogus"}, "", 2, "unknown subcommand"},
+		{"hypr dispatch missing", []string{"hypr", "dispatch"}, "", 2, "missing dispatcher"},
+		{"input missing action", []string{"input"}, "", 2, "missing action"},
+		{"input unknown action", []string{"input", "bogus"}, "", 2, "unknown action"},
+		{"input type missing text", []string{"input", "--dry-run", "type"}, "", 2, "missing text"},
+		{"input key missing combo", []string{"input", "--dry-run", "key"}, "", 2, "missing combo"},
+		{"input move bad int", []string{"input", "--dry-run", "move", "abc", "10"}, "", 2, "must be integers"},
+		{"input move-abs 4 args", []string{"input", "--dry-run", "move-abs", "1", "2", "3"}, "", 2, "expected <x> <y>"},
+		{"input click-at numeric 4th", []string{"input", "--dry-run", "click-at", "1", "2", "1920"}, "", 2, "expected <x> <y>"},
+		{"input scroll bad int", []string{"input", "--dry-run", "scroll", "nope"}, "", 2, "must be an integer"},
+		{"input sequence bad json", []string{"input", "--dry-run", "sequence", "{bad"}, "", 2, "invalid JSON"},
+		{"input sequence stdin", []string{"input", "--dry-run", "sequence", "-"}, `[{"action":"click","button":"left"}]`, 0, ""},
+		{"cdp missing subcmd", []string{"cdp"}, "", 2, "missing subcommand"},
+		{"cdp invalid port 0", []string{"cdp", "--port", "0", "targets"}, "", 2, "invalid port"},
+		{"cdp invalid port 70000", []string{"cdp", "--port", "70000", "targets"}, "", 2, "invalid port"},
+		{"cdp unknown subcmd", []string{"cdp", "bogus"}, "", 2, "unknown subcommand"},
+		{"cdp navigate missing url", []string{"cdp", "navigate", "tab1"}, "", 2, "missing url"},
+		{"cdp eval missing expr", []string{"cdp", "eval"}, "", 2, "missing expression"},
+		{"cdp screenshot missing path", []string{"cdp", "screenshot"}, "", 2, "missing output path"},
+	}
+
+	for _, tc := range cases {
+		var out, errBuf bytes.Buffer
+		code := runCLI(ctx, pm, tc.args, strings.NewReader(tc.stdin), &out, &errBuf)
+		if code != tc.wantCode {
+			t.Fatalf("%s: got exit %d, want %d (stderr: %s)", tc.name, code, tc.wantCode, errBuf.String())
+		}
+		if tc.wantErr != "" && !strings.Contains(errBuf.String(), tc.wantErr) {
+			t.Fatalf("%s: stderr %q missing %q", tc.name, errBuf.String(), tc.wantErr)
+		}
+	}
+}
+
+func TestCLIHyprPausedPolicyWithoutSocket(t *testing.T) {
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := pm.Update(func(c *policy.Config) { c.Paused = true }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), pm, []string{"hypr", "workspaces"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "paused") {
+		t.Fatalf("expected paused policy error, got code=%d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLICDPTargetsAndVersion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/json/version":
+			_, _ = w.Write([]byte(`{"Browser":"Chrome/130.0"}`))
+		case "/json/list":
+			_, _ = w.Write([]byte(`[{"id":"p1","title":"Tab","type":"page","url":"https://example.com","webSocketDebuggerUrl":""}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	port := u.Port()
+
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := runCLI(context.Background(), pm, []string{"cdp", "--port", port, "version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cdp version exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Chrome/130.0") {
+		t.Fatalf("unexpected cdp version output: %q", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(context.Background(), pm, []string{"cdp", "--port", port, "targets"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cdp targets exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"id":"p1"`) {
+		t.Fatalf("unexpected cdp targets output: %q", out.String())
 	}
 }

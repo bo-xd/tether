@@ -252,7 +252,7 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 	case "exec":
 		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", luaQuote(joined))
 	case "workspace":
-		if !strings.HasPrefix(joined, "+") {
+		if !strings.HasPrefix(joined, "+") && !strings.HasPrefix(joined, "-") {
 			if _, err := strconv.Atoi(joined); err == nil {
 				return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
 			}
@@ -287,7 +287,7 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 	case "togglefloating":
 		return "hl.dsp.window.float()"
 	case "movetoworkspace":
-		if !strings.HasPrefix(joined, "+") {
+		if !strings.HasPrefix(joined, "+") && !strings.HasPrefix(joined, "-") {
 			if _, err := strconv.Atoi(joined); err == nil {
 				return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
 			}
@@ -427,7 +427,13 @@ func (c *Client) SubscribeEvents(ctx context.Context, handler func(Event) error)
 
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line := scanner.Text()
+		if line == "" {
+			continue
+		}
 		name, data, _ := strings.Cut(line, ">>")
 		if err := handler(Event{Name: name, Data: data}); err != nil {
 			return err

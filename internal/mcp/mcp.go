@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -259,11 +260,20 @@ func (s *Server) callExec(ctx context.Context, rawArgs json.RawMessage) toolResu
 	return jsonTool(res)
 }
 
+func unmarshalOptionalArgs(raw json.RawMessage, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 func (s *Server) callHyprQuery(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var args struct {
 		Verbose bool `json:"verbose"`
 	}
-	_ = json.Unmarshal(rawArgs, &args)
+	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
 
 	endpoint := strings.TrimPrefix(name, "hypr_")
 	if s.Policy != nil {
@@ -328,10 +338,8 @@ func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) 
 
 func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var req tray.InputRequest
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return errTool(err)
-		}
+	if err := unmarshalOptionalArgs(rawArgs, &req); err != nil {
+		return errTool(err)
 	}
 	switch name {
 	case "input_type":
@@ -423,7 +431,9 @@ func (s *Server) callCDPTargets(ctx context.Context, rawArgs json.RawMessage) to
 		BaseURL string `json:"base_url"`
 		Verbose bool   `json:"verbose"`
 	}
-	_ = json.Unmarshal(rawArgs, &args)
+	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
 	if s.Policy != nil {
 		if err := s.Policy.CheckCDP("targets", "", false); err != nil {
 			s.pushTrayAudit("cdp", "targets", false, err.Error())
@@ -454,7 +464,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		Scale      float64           `json:"scale"`
 		Clip       *cdp.ViewportClip `json:"clip"`
 	}
-	if err := json.Unmarshal(rawArgs, &args); err != nil {
+	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
 		return errTool(err)
 	}
 
@@ -573,7 +583,9 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 		MaxDepth int    `json:"max_depth"`
 		MaxItems int    `json:"max_items"`
 	}
-	_ = json.Unmarshal(rawArgs, &args)
+	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
 	if s.Policy != nil {
 		if err := s.Policy.CheckScreen("a11y_tree", ""); err != nil {
 			s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
@@ -597,10 +609,8 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 
 func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage) toolResult {
 	var opts screen.Options
-	if len(rawArgs) > 0 {
-		if err := json.Unmarshal(rawArgs, &opts); err != nil {
-			return errTool(err)
-		}
+	if err := unmarshalOptionalArgs(rawArgs, &opts); err != nil {
+		return errTool(err)
 	}
 	if s.Policy != nil {
 		class, title := s.activeWindowMeta(ctx)
@@ -632,6 +642,10 @@ func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage)
 func (s *Server) callClipboard(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	class, title := s.activeWindowMeta(ctx)
 	if name == "clipboard_get" {
+		var empty struct{}
+		if err := unmarshalOptionalArgs(rawArgs, &empty); err != nil {
+			return errTool(err)
+		}
 		if s.Policy != nil {
 			if err := s.Policy.CheckClipboard("get", false, class, title); err != nil {
 				s.pushTrayAudit("clipboard", "get", false, err.Error())

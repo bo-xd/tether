@@ -537,7 +537,7 @@ func matchAllowedDomain(rawURL string, allowDomains []string) bool {
 			continue
 		}
 		if strings.ContainsAny(ld, "*?") {
-			if matchPattern(host, ld) {
+			if ok, _ := filepath.Match(ld, host); ok {
 				return true
 			}
 			continue
