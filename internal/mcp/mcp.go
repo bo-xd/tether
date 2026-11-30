@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"tether/internal/a11y"
 	"tether/internal/cdp"
 	"tether/internal/hypr"
 	"tether/internal/policy"
@@ -195,6 +196,9 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 
 	case "screen_capture":
 		return s.callScreenCapture(ctx, params.Arguments)
+
+	case "a11y_tree":
+		return s.callA11yTree(ctx, params.Arguments)
 
 	case "clipboard_get", "clipboard_set":
 		return s.callClipboard(ctx, params.Name, params.Arguments)
@@ -610,6 +614,32 @@ func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		App      string `json:"app"`
+		MaxDepth int    `json:"max_depth"`
+		MaxItems int    `json:"max_items"`
+	}
+	_ = json.Unmarshal(rawArgs, &args)
+	if s.Policy != nil {
+		if err := s.Policy.CheckScreen("a11y_tree", ""); err != nil {
+			s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
+			return errTool(err)
+		}
+	}
+	nodes, err := a11y.QueryTree(ctx, a11y.Options{
+		App:      args.App,
+		MaxDepth: args.MaxDepth,
+		MaxItems: args.MaxItems,
+	})
+	if err != nil {
+		s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
+		return errTool(err)
+	}
+	s.pushTrayAudit("screen", "a11y_tree", true, "")
+	return jsonTool(nodes)
+}
+
 func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage) toolResult {
 	var opts screen.Options
 	if len(rawArgs) > 0 {
@@ -785,6 +815,15 @@ func toolDefinitions() []toolDef {
 				"steps":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 				"dry_run": boolProp(),
 			}, "steps"),
+		},
+		{
+			Name:        "a11y_tree",
+			Description: "Query AT-SPI2 accessibility tree for visible UI elements and screen coordinates",
+			InputSchema: schema(map[string]any{
+				"app":       strProp(),
+				"max_depth": intProp(),
+				"max_items": intProp(),
+			}),
 		},
 		{
 			Name:        "screen_capture",

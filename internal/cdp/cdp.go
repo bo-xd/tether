@@ -329,12 +329,25 @@ const domSummaryJS = `(() => {
     if (el.id) sel += '#' + el.id;
     else if (el.name) sel += '[name="' + el.name + '"]';
     const text = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-    const item = { tag: el.tagName.toLowerCase(), selector: sel, text };
+    const item = {
+      tag: el.tagName.toLowerCase(),
+      selector: sel,
+      text,
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      w: Math.round(r.width),
+      h: Math.round(r.height)
+    };
     if (el.href) item.href = el.href.slice(0, 120);
     if (el.type) item.type = el.type;
     out.push(item);
   }
-  return { title: document.title, url: location.href, items: out };
+  return {
+    title: document.title,
+    url: location.href,
+    chrome_top: Math.max(0, Math.round(window.outerHeight - window.innerHeight)),
+    items: out
+  };
 })()`
 
 // DOMSummary extracts visible interactive elements (links, buttons, inputs) with selectors and short text.

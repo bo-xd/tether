@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"tether/internal/a11y"
 	"tether/internal/cdp"
 	"tether/internal/hypr"
 	"tether/internal/mcp"
@@ -69,6 +70,8 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 			return 1
 		}
 		return 0
+	case "a11y":
+		return cmdA11y(ctx, pm, args[1:], stdout, stderr)
 	case "tray":
 		if err := tray.Run(ctx); err != nil && err != context.Canceled {
 			fmt.Fprintf(stderr, "tray error: %v\n", err)
@@ -94,11 +97,44 @@ Commands:
   input   Virtual keyboard/mouse via /dev/uinput (--dry-run, type, key, move, move-abs, click, click-at, scroll)
   screen  Capture screen/region/active window via grim (--active-window, --region, --format, --quality, --scale, --output, --base64)
   cdp     Chrome DevTools Protocol (--port 9222, --verbose, version, targets, navigate, eval, dom-summary, screenshot)
+  a11y    Query AT-SPI2 accessibility tree (--app substr, --max-depth 12, --max-items 80)
   mcp     Start stdio JSON-RPC 2.0 MCP server (policy-enforced)
   tray    Start system tray + local settings WebUI + control socket daemon
   version Print version
   help    Show this help
 `)
+}
+
+func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("a11y", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	app := fs.String("app", "", "filter by application name substring")
+	maxDepth := fs.Int("max-depth", 12, "maximum tree depth")
+	maxItems := fs.Int("max-items", 80, "maximum elements to return")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if pm != nil {
+		if err := pm.CheckScreen("a11y", ""); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+	}
+	nodes, err := a11y.QueryTree(ctx, a11y.Options{
+		App:      *app,
+		MaxDepth: *maxDepth,
+		MaxItems: *maxItems,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
+	}
+	enc := json.NewEncoder(stdout)
+	if err := enc.Encode(nodes); err != nil {
+		fmt.Fprintf(stderr, "%v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func cmdRun(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
@@ -369,6 +405,37 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 			return 2
 		}
 		req.Delta = int32(delta)
+	case "sequence":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "input sequence: expected <json-array> or - for stdin")
+			return 2
+		}
+		rawSeq := rest[1]
+		if rawSeq == "-" {
+			b, errRead := io.ReadAll(os.Stdin)
+			if errRead != nil {
+				fmt.Fprintf(stderr, "input sequence: read stdin: %v\n", errRead)
+				return 2
+			}
+			rawSeq = string(b)
+		}
+		var steps []uinput.SequenceStep
+		if errJSON := json.Unmarshal([]byte(rawSeq), &steps); errJSON != nil {
+			fmt.Fprintf(stderr, "input sequence: invalid JSON: %v\n", errJSON)
+			return 2
+		}
+		for i := range steps {
+			if (steps[i].Action == "move_abs" || steps[i].Action == "click_at") && (steps[i].ScreenW <= 0 || steps[i].ScreenH <= 0) {
+				rw, rh, errResolve := resolveDesktopBounds(ctx, steps[i].ScreenW, steps[i].ScreenH)
+				if errResolve != nil {
+					fmt.Fprintf(stderr, "%v\n", errResolve)
+					return 1
+				}
+				steps[i].ScreenW = rw
+				steps[i].ScreenH = rh
+			}
+		}
+		req.Steps = steps
 	default:
 		fmt.Fprintf(stderr, "input: unknown action %q\n", rest[0])
 		return 2

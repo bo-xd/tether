@@ -82,4 +82,14 @@ func TestCLIInputMoveAbsAndClickAtDryRun(t *testing.T) {
 	if !strings.Contains(out.String(), "dry-run:") {
 		t.Fatalf("unexpected click-at output: %q", out.String())
 	}
+
+	out.Reset()
+	errBuf.Reset()
+	seqJSON := `[{"action":"move","dx":5,"dy":5},{"action":"type","text":"hi"}]`
+	if code := runCLI(ctx, pm, []string{"input", "--dry-run", "sequence", seqJSON}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("sequence exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "dry-run:") {
+		t.Fatalf("unexpected sequence output: %q", out.String())
+	}
 }

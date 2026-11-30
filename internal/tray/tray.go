@@ -204,10 +204,11 @@ type InputRequest struct {
 	Y       int32  `json:"y,omitempty"`
 	ScreenW int32  `json:"screen_w,omitempty"`
 	ScreenH int32  `json:"screen_h,omitempty"`
-	Button       string `json:"button,omitempty"`
-	Delta        int32  `json:"delta,omitempty"`
-	ExpectWindow string `json:"expect_window,omitempty"`
-	DryRun       bool   `json:"dry_run,omitempty"`
+	Button       string                `json:"button,omitempty"`
+	Delta        int32                 `json:"delta,omitempty"`
+	Steps        []uinput.SequenceStep `json:"steps,omitempty"`
+	ExpectWindow string                `json:"expect_window,omitempty"`
+	DryRun       bool                  `json:"dry_run,omitempty"`
 }
 
 // ControlRequest is a single newline-delimited JSON RPC request on tether.sock.
@@ -448,6 +449,8 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 		return dev.ClickAt(req.X, req.Y, req.ScreenW, req.ScreenH, btn)
 	case "scroll":
 		return dev.Scroll(req.Delta)
+	case "sequence":
+		return dev.ExecuteSequence(req.Steps)
 	default:
 		return fmt.Errorf("input: unknown action %q", req.Kind)
 	}

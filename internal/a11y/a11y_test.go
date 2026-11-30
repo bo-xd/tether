@@ -1,0 +1,21 @@
+package a11y
+
+import "testing"
+
+func TestIsInterestingNode(t *testing.T) {
+	if isInterestingNode("push button", "", 0, 20) {
+		t.Fatal("expected zero-width element to be ignored")
+	}
+	if !isInterestingNode("push button", "", 100, 32) {
+		t.Fatal("expected interactive push button with positive bounds to be included")
+	}
+	if !isInterestingNode("entry", "Email", 200, 36) {
+		t.Fatal("expected entry with positive bounds to be included")
+	}
+	if isInterestingNode("panel", "container", 500, 500) {
+		t.Fatal("expected generic panel container to be filtered")
+	}
+	if !isInterestingNode("heading", "Welcome", 400, 40) {
+		t.Fatal("expected named heading to be included")
+	}
+}
