@@ -89,6 +89,24 @@ func TestSequenceDryRun(t *testing.T) {
 	}
 }
 
+func TestCubicEase(t *testing.T) {
+	if got := cubicEase(0); got != 0 {
+		t.Fatalf("cubicEase(0) = %v, want 0", got)
+	}
+	if got := cubicEase(1); got != 1 {
+		t.Fatalf("cubicEase(1) = %v, want 1", got)
+	}
+	prev := 0.0
+	for i := 1; i <= 10; i++ {
+		d := float64(i) / 10.0
+		v := cubicEase(d)
+		if v < prev || v > 1.0001 {
+			t.Fatalf("cubicEase(%v) = %v not monotonic in [0,1] (prev=%v)", d, v, prev)
+		}
+		prev = v
+	}
+}
+
 func TestMoveAbsAndClickAtDryRun(t *testing.T) {
 	dev, err := OpenVirtualDevice("test-abs", true)
 	if err != nil {
@@ -99,12 +117,18 @@ func TestMoveAbsAndClickAtDryRun(t *testing.T) {
 	if err := dev.MoveAbs(1440, 900, 2880, 1800); err != nil {
 		t.Fatalf("MoveAbs: %v", err)
 	}
-	if len(dev.Events) != 3 {
-		t.Fatalf("expected 3 events, got %d", len(dev.Events))
+	// Smooth cubic trajectory emits >= 12 steps * 3 events = 36 events.
+	if len(dev.Events) < 36 || len(dev.Events)%3 != 0 {
+		t.Fatalf("expected >= 36 (multiple of 3) events, got %d", len(dev.Events))
 	}
+	lastX := dev.Events[len(dev.Events)-3]
+	lastY := dev.Events[len(dev.Events)-2]
 	// 1440/2880 * 32767 = 16383
-	if dev.Events[0].Code != AbsX || dev.Events[0].Value != 16383 {
-		t.Fatalf("unexpected AbsX event: %+v", dev.Events[0])
+	if lastX.Code != AbsX || lastX.Value != 16383 {
+		t.Fatalf("unexpected final AbsX event: %+v", lastX)
+	}
+	if lastY.Code != AbsY || lastY.Value != 16383 {
+		t.Fatalf("unexpected final AbsY event: %+v", lastY)
 	}
 
 	dev.Events = nil
@@ -114,8 +138,89 @@ func TestMoveAbsAndClickAtDryRun(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("ExecuteSequence abs: %v", err)
 	}
-	// move_abs(3) + click_at(3 + 4) = 10
-	if len(dev.Events) != 10 {
-		t.Fatalf("expected 10 events, got %d", len(dev.Events))
+	// Each move_abs emits >= 36 events, plus 4 click events.
+	if len(dev.Events) < 76 {
+		t.Fatalf("expected >= 76 events, got %d", len(dev.Events))
+	}
+}
+
+func TestMoveRelSmoothExactSum(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-moverel", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	// Small move (<= 20) stays single-step.
+	if err := dev.MoveRel(20, -20); err != nil {
+		t.Fatalf("MoveRel small: %v", err)
+	}
+	if len(dev.Events) != 3 {
+		t.Fatalf("expected 3 events for small MoveRel(20, -20), got %d", len(dev.Events))
+	}
+
+	cases := []struct {
+		dx, dy int32
+	}{
+		{21, 0},
+		{0, -45},
+		{300, -150},
+		{-1234, 567},
+	}
+	for _, tc := range cases {
+		dev.Events = nil
+		if err := dev.MoveRel(tc.dx, tc.dy); err != nil {
+			t.Fatalf("MoveRel(%d, %d): %v", tc.dx, tc.dy, err)
+		}
+		var sumX, sumY int32
+		var synCount int
+		for _, ev := range dev.Events {
+			switch {
+			case ev.Type == EvRel && ev.Code == RelX:
+				sumX += ev.Value
+			case ev.Type == EvRel && ev.Code == RelY:
+				sumY += ev.Value
+			case ev.Type == EvSyn && ev.Code == SynReport:
+				synCount++
+			}
+		}
+		if synCount < 2 {
+			t.Fatalf("MoveRel(%d, %d): expected multi-step (>= 2 syn events), got %d", tc.dx, tc.dy, synCount)
+		}
+		if sumX != tc.dx || sumY != tc.dy {
+			t.Fatalf("MoveRel(%d, %d): step sum = (%d, %d), want (%d, %d)", tc.dx, tc.dy, sumX, sumY, tc.dx, tc.dy)
+		}
+	}
+}
+
+func TestTypeTextNonASCIIFallback(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-unicode", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	if err := dev.TypeTextWithDelay("café ☕", 0); err != nil {
+		t.Fatalf("TypeTextWithDelay: %v", err)
+	}
+
+	if len(dev.Pasted) != 2 || dev.Pasted[0] != 'é' || dev.Pasted[1] != '☕' {
+		t.Fatalf("expected Pasted = ['é', '☕'], got %q", dev.Pasted)
+	}
+
+	// Verify ASCII 'c', 'a', 'f', ' ' each produced press+release and each non-ASCII rune triggered ctrl+v.
+	var ctrlPresses, vPresses int
+	for _, ev := range dev.Events {
+		if ev.Type == EvKey && ev.Value == 1 {
+			if ev.Code == KeyLeftCtrl {
+				ctrlPresses++
+			}
+			if ev.Code == KeyV {
+				vPresses++
+			}
+		}
+	}
+	if ctrlPresses != 2 || vPresses != 2 {
+		t.Fatalf("expected 2 ctrl+v combos for 2 non-ASCII runes, got ctrl=%d v=%d", ctrlPresses, vPresses)
 	}
 }

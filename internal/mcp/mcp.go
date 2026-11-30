@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"tether/internal/cdp"
@@ -66,6 +67,18 @@ type Server struct {
 	Policy     *policy.Manager
 	CDPBaseURL string
 	TraySocket string
+
+	uinputMu  sync.Mutex
+	uinputDev *uinput.Device
+}
+
+func (s *Server) closeUinput() {
+	s.uinputMu.Lock()
+	defer s.uinputMu.Unlock()
+	if s.uinputDev != nil {
+		_ = s.uinputDev.Close()
+		s.uinputDev = nil
+	}
 }
 
 // NewServer creates an MCP server backed by ~/.config/tether/config.json.
@@ -92,6 +105,7 @@ func NewServerWithPolicy(pm *policy.Manager) *Server {
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
+	defer s.closeUinput()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	enc := json.NewEncoder(w)
@@ -321,21 +335,47 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		}
 	}
 
-	dev, err := uinput.OpenVirtualDevice("tether-mcp", base.DryRun)
-	if err != nil {
-		return errTool(err)
+	var dev *uinput.Device
+	if base.DryRun {
+		var err error
+		dev, err = uinput.OpenVirtualDevice("tether-mcp", true)
+		if err != nil {
+			return errTool(err)
+		}
+		defer dev.Close()
+	} else {
+		s.uinputMu.Lock()
+		defer s.uinputMu.Unlock()
+		if s.uinputDev == nil {
+			d, err := uinput.OpenVirtualDevice("tether-mcp", false)
+			if err != nil {
+				return errTool(err)
+			}
+			s.uinputDev = d
+		}
+		dev = s.uinputDev
+		if hc, err := hypr.NewClient(); err == nil {
+			if cx, cy, err := hc.CursorPos(ctx); err == nil {
+				dev.SetCursorPos(cx, cy)
+			}
+		}
 	}
-	defer dev.Close()
 
+	var err error
 	switch name {
 	case "input_type":
 		var args struct {
-			Text string `json:"text"`
+			Text    string `json:"text"`
+			DelayMs *int   `json:"delay_ms"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
 		}
-		err = dev.TypeText(args.Text)
+		if args.DelayMs != nil {
+			err = dev.TypeTextWithDelay(args.Text, *args.DelayMs)
+		} else {
+			err = dev.TypeText(args.Text)
+		}
 	case "input_key":
 		var args struct {
 			Combo string `json:"combo"`
@@ -371,6 +411,22 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errTool(err)
+		}
+		if args.ScreenW <= 0 || args.ScreenH <= 0 {
+			hc, errHypr := hypr.NewClient()
+			if errHypr != nil {
+				return errTool(fmt.Errorf("auto-resolve screen bounds: %w", errHypr))
+			}
+			bw, bh, errBounds := hc.DesktopBounds(ctx)
+			if errBounds != nil {
+				return errTool(fmt.Errorf("auto-resolve screen bounds: %w", errBounds))
+			}
+			if args.ScreenW <= 0 {
+				args.ScreenW = bw
+			}
+			if args.ScreenH <= 0 {
+				args.ScreenH = bh
+			}
 		}
 		err = dev.ClickAt(args.X, args.Y, args.ScreenW, args.ScreenH, args.Button)
 	case "input_scroll":
@@ -428,6 +484,8 @@ func (s *Server) callCDPTargets(ctx context.Context, rawArgs json.RawMessage) to
 func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var args struct {
 		WSURL      string            `json:"ws_url"`
+		TargetID   string            `json:"target_id"`
+		BaseURL    string            `json:"base_url"`
 		URL        string            `json:"url"`
 		Expression string            `json:"expression"`
 		Format     string            `json:"format"`
@@ -437,9 +495,6 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return errTool(err)
-	}
-	if args.WSURL == "" {
-		return errTool(fmt.Errorf("ws_url is required"))
 	}
 
 	isMutation := name == "cdp_navigate" || name == "cdp_eval"
@@ -452,6 +507,21 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			s.pushTrayAudit("cdp", name, false, err.Error())
 			return errTool(err)
 		}
+	}
+
+	if args.WSURL == "" {
+		base := args.BaseURL
+		if base == "" {
+			base = s.CDPBaseURL
+		}
+		target, err := cdp.ResolveTarget(ctx, base, args.TargetID)
+		if err != nil {
+			return errTool(err)
+		}
+		if target.WebSocketDebuggerURL == "" {
+			return errTool(fmt.Errorf("cdp: target %q has no websocket debugger url", target.ID))
+		}
+		args.WSURL = target.WebSocketDebuggerURL
 	}
 
 	conn, err := cdp.Connect(ctx, args.WSURL)
@@ -691,11 +761,11 @@ func toolDefinitions() []toolDef {
 		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "dry_run": boolProp()})},
 		{
 			Name:        "input_click_at",
-			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click",
+			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click (auto-resolves bounds from Hyprland if omitted)",
 			InputSchema: schema(map[string]any{
 				"x": intProp(), "y": intProp(), "screen_w": intProp(), "screen_h": intProp(),
 				"button": strProp(), "dry_run": boolProp(),
-			}, "x", "y", "screen_w", "screen_h"),
+			}, "x", "y"),
 		},
 		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "dry_run": boolProp()}, "delta")},
 		{
@@ -721,18 +791,20 @@ func toolDefinitions() []toolDef {
 		{Name: "clipboard_get", Description: "Read Wayland clipboard via wl-paste", InputSchema: schema(map[string]any{})},
 		{Name: "clipboard_set", Description: "Write Wayland clipboard via wl-copy", InputSchema: schema(map[string]any{"text": strProp()}, "text")},
 		{Name: "cdp_targets", Description: "List Chrome CDP targets", InputSchema: schema(map[string]any{"base_url": strProp(), "verbose": boolProp()})},
-		{Name: "cdp_navigate", Description: "Navigate CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "url": strProp()}, "ws_url", "url")},
-		{Name: "cdp_eval", Description: "Eval JS in CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "expression": strProp()}, "ws_url", "expression")},
-		{Name: "cdp_dom_summary", Description: "Summarize visible DOM controls", InputSchema: schema(map[string]any{"ws_url": strProp()}, "ws_url")},
+		{Name: "cdp_navigate", Description: "Navigate CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp(), "url": strProp()}, "url")},
+		{Name: "cdp_eval", Description: "Eval JS in CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp(), "expression": strProp()}, "expression")},
+		{Name: "cdp_dom_summary", Description: "Summarize visible DOM controls", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp()})},
 		{
 			Name:        "cdp_screenshot",
 			Description: "Capture JPEG/PNG screenshot",
 			InputSchema: schema(map[string]any{
-				"ws_url":  strProp(),
-				"format":  strProp(),
-				"quality": intProp(),
-				"scale":   numProp(),
-			}, "ws_url"),
+				"ws_url":    strProp(),
+				"target_id": strProp(),
+				"base_url":  strProp(),
+				"format":    strProp(),
+				"quality":   intProp(),
+				"scale":     numProp(),
+			}),
 		},
 	}
 }

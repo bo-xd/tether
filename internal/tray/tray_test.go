@@ -3,6 +3,7 @@ package tray
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -180,5 +181,113 @@ func TestControlSocketRoundTrip(t *testing.T) {
 	r4 := call(ControlRequest{Op: "bogus"})
 	if r4.OK || r4.Error == "" {
 		t.Fatalf("expected error for unknown op, got %+v", r4)
+	}
+}
+
+func TestControlSocketInputForwarding(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	sockPath := filepath.Join(dir, "tether.sock")
+
+	// 1. When tray socket is not running, ForwardInput returns (false, nil) for clean fallback.
+	handled, err := ForwardInput(context.Background(), sockPath, InputRequest{
+		Kind:   "type",
+		Text:   "hi",
+		DryRun: true,
+	})
+	if handled || err != nil {
+		t.Fatalf("expected (false, nil) when socket absent, got (%v, %v)", handled, err)
+	}
+
+	mgr, err := policy.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	var audited atomic.Int32
+	srv, err := StartControlServer(sockPath, mgr, func(tool string, ts time.Time) {
+		if tool == "uinput" {
+			audited.Add(1)
+		}
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartControlServer: %v", err)
+	}
+	defer srv.Close()
+
+	// 2. First input lazily opens a persistent uinput device.
+	zeroDelay := 0
+	handled, err = ForwardInput(context.Background(), sockPath, InputRequest{
+		Kind:    "type",
+		Text:    "ab",
+		DelayMs: &zeroDelay,
+		DryRun:  true,
+	})
+	if !handled || err != nil {
+		t.Fatalf("first ForwardInput failed: handled=%v err=%v", handled, err)
+	}
+
+	srv.uinputMu.Lock()
+	firstDev := srv.uinputDev
+	firstEvents := 0
+	if firstDev != nil {
+		firstEvents = len(firstDev.Events)
+	}
+	srv.uinputMu.Unlock()
+	if firstDev == nil || firstEvents == 0 {
+		t.Fatalf("expected persistent uinputDev with events after first call, got dev=%v events=%d", firstDev, firstEvents)
+	}
+
+	// 3. Subsequent input reuses the exact same persistent device.
+	handled, err = ForwardInput(context.Background(), sockPath, InputRequest{
+		Kind:   "click",
+		Button: "left",
+		DryRun: true,
+	})
+	if !handled || err != nil {
+		t.Fatalf("second ForwardInput failed: handled=%v err=%v", handled, err)
+	}
+
+	srv.uinputMu.Lock()
+	secondDev := srv.uinputDev
+	secondEvents := len(secondDev.Events)
+	srv.uinputMu.Unlock()
+	if secondDev != firstDev {
+		t.Fatalf("expected persistent uinputDev to be reused across calls")
+	}
+	if secondEvents <= firstEvents {
+		t.Fatalf("expected events to accumulate on persistent device (%d <= %d)", secondEvents, firstEvents)
+	}
+	if audited.Load() != 2 {
+		t.Fatalf("expected 2 uinput audit callbacks, got %d", audited.Load())
+	}
+
+	// 4. Policy denial on the tray server returns (true, err) and does not fall back.
+	if err := mgr.Update(func(c *policy.Config) { c.AllowUinput = false }); err != nil {
+		t.Fatalf("Update policy: %v", err)
+	}
+	handled, err = ForwardInput(context.Background(), sockPath, InputRequest{
+		Kind:   "scroll",
+		Delta:  1,
+		DryRun: true,
+	})
+	if !handled || err == nil {
+		t.Fatalf("expected (true, error) on policy denial, got (%v, %v)", handled, err)
+	}
+
+	recent := mgr.RecentAudit(1)
+	if len(recent) != 1 || recent[0].Tool != "uinput" || recent[0].Allowed {
+		t.Fatalf("expected denied uinput audit entry, got %+v", recent)
+	}
+
+	// 5. Closing the server closes and clears the persistent uinput device.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	srv.uinputMu.Lock()
+	closedDev := srv.uinputDev
+	srv.uinputMu.Unlock()
+	if closedDev != nil {
+		t.Fatalf("expected uinputDev to be nil after Close, got %v", closedDev)
 	}
 }

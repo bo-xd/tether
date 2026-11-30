@@ -105,6 +105,55 @@ func (c *Client) Monitors(ctx context.Context) (json.RawMessage, error) {
 	return c.QueryJSON(ctx, "j/monitors")
 }
 
+// DesktopBounds queries j/monitors and returns total desktop bounds (max(x+width), max(y+height)).
+func (c *Client) DesktopBounds(ctx context.Context) (int32, int32, error) {
+	raw, err := c.Monitors(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var monitors []struct {
+		X      int32 `json:"x"`
+		Y      int32 `json:"y"`
+		Width  int32 `json:"width"`
+		Height int32 `json:"height"`
+	}
+	if err := json.Unmarshal(raw, &monitors); err != nil {
+		return 0, 0, fmt.Errorf("hypr: decode monitors: %w", err)
+	}
+	if len(monitors) == 0 {
+		return 0, 0, errors.New("hypr: no monitors returned")
+	}
+	var maxW, maxH int32
+	for _, m := range monitors {
+		if right := m.X + m.Width; right > maxW {
+			maxW = right
+		}
+		if bottom := m.Y + m.Height; bottom > maxH {
+			maxH = bottom
+		}
+	}
+	if maxW <= 0 || maxH <= 0 {
+		return 0, 0, fmt.Errorf("hypr: invalid desktop bounds %dx%d", maxW, maxH)
+	}
+	return maxW, maxH, nil
+}
+
+// CursorPos returns the current pointer position (x, y) in compositor coordinates.
+func (c *Client) CursorPos(ctx context.Context) (int32, int32, error) {
+	raw, err := c.QueryJSON(ctx, "j/cursorpos")
+	if err != nil {
+		return 0, 0, err
+	}
+	var pos struct {
+		X int32 `json:"x"`
+		Y int32 `json:"y"`
+	}
+	if err := json.Unmarshal(raw, &pos); err != nil {
+		return 0, 0, fmt.Errorf("hypr: decode cursorpos: %w", err)
+	}
+	return pos.X, pos.Y, nil
+}
+
 // Dispatch executes a Hyprland dispatcher command, translating legacy dispatchers
 // to Hyprland 0.56.2 Lua expressions when needed.
 func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string) error {
@@ -136,12 +185,14 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 	joined := strings.TrimSpace(strings.Join(args, " "))
 	switch dispatcher {
 	case "exec":
-		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", strconv.Quote(joined))
+		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", luaQuote(joined))
 	case "workspace":
 		if _, err := strconv.Atoi(joined); err == nil {
 			return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
 		}
-		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", strconv.Quote(joined))
+		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", luaQuote(joined))
+	case "focuswindow":
+		return fmt.Sprintf("hl.dsp.focus({ window = %s })", luaQuote(joined))
 	case "killactive":
 		return "hl.dsp.window.close()"
 	case "fullscreen":
@@ -152,7 +203,7 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		if _, err := strconv.Atoi(joined); err == nil {
 			return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
 		}
-		return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", strconv.Quote(joined))
+		return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", luaQuote(joined))
 	case "cyclenext":
 		return "hl.dsp.window.cycle_next()"
 	default:
@@ -161,6 +212,45 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		}
 		return dispatcher + " " + joined
 	}
+}
+
+// luaQuote formats s as a double-quoted Lua string literal, using decimal escapes
+// for control bytes so it is valid across all Lua versions.
+func luaQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\v':
+			b.WriteString(`\v`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, `\%03d`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // QueryCompact queries a Hyprland JSON endpoint and strips noisy fields unless verbose is true.

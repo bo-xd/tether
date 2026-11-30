@@ -2,7 +2,10 @@ package uinput
 
 import (
 	"fmt"
+	"math"
+	"math/rand"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"time"
@@ -82,9 +85,21 @@ type InputEvent struct {
 
 // Device represents a virtual keyboard + mouse backed by /dev/uinput.
 type Device struct {
-	file   *os.File
-	DryRun bool
-	Events []InputEvent
+	file          *os.File
+	DryRun        bool
+	Events        []InputEvent
+	Pasted        []rune
+	copyClipboard func(string) error
+	hasCursor     bool
+	cursorX       int32
+	cursorY       int32
+}
+
+// SetCursorPos seeds the device's known starting cursor position in compositor coordinates.
+func (d *Device) SetCursorPos(x, y int32) {
+	d.cursorX = x
+	d.cursorY = y
+	d.hasCursor = true
 }
 
 // OpenVirtualDevice opens /dev/uinput and registers a virtual keyboard/mouse device.
@@ -180,6 +195,8 @@ func (d *Device) Close() error {
 	if d.DryRun || d.file == nil {
 		return nil
 	}
+	// Let the compositor finish draining the final EV_SYN before destroying the device.
+	time.Sleep(40 * time.Millisecond)
 	_ = d.ioctl(uiDevDestroy, 0)
 	err := d.file.Close()
 	d.file = nil
@@ -205,12 +222,53 @@ func (d *Device) sync() error {
 	return d.emit(EvSyn, SynReport, 0)
 }
 
-// TypeText types an ASCII string via virtual keyboard events.
+const defaultTypeDelayMs = 48
+
+// TypeText types an ASCII string via virtual keyboard events with human-like pacing.
 func (d *Device) TypeText(text string) error {
-	for _, r := range text {
+	return d.TypeTextWithDelay(text, defaultTypeDelayMs)
+}
+
+func wlCopy(s string) error {
+	return exec.Command("wl-copy", "--", s).Run()
+}
+
+func (d *Device) pasteRune(r rune) error {
+	if d.DryRun {
+		d.Pasted = append(d.Pasted, r)
+	} else {
+		copyFn := d.copyClipboard
+		if copyFn == nil {
+			copyFn = wlCopy
+		}
+		if err := copyFn(string(r)); err != nil {
+			return fmt.Errorf("uinput: wl-copy for %q: %w", r, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return d.KeyCombo("ctrl+v")
+}
+
+// TypeTextWithDelay types a string with a base inter-key delay in milliseconds.
+// ASCII characters in charToKey are typed via evdev key events; unsupported runes
+// fall back to clipboard paste via wl-copy + ctrl+v.
+func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
+	if delayMs < 0 {
+		delayMs = 0
+	}
+	var prev rune
+	runes := []rune(text)
+	for i, r := range runes {
 		km, ok := charToKey[r]
 		if !ok {
-			return fmt.Errorf("uinput: unsupported character %q", r)
+			if err := d.pasteRune(r); err != nil {
+				return err
+			}
+			if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
+				time.Sleep(time.Duration(delayMs) * time.Millisecond)
+			}
+			prev = r
+			continue
 		}
 		if km.Shift {
 			if err := d.emit(EvKey, KeyLeftShift, 1); err != nil {
@@ -223,6 +281,10 @@ func (d *Device) TypeText(text string) error {
 		if err := d.sync(); err != nil {
 			return err
 		}
+		if !d.DryRun {
+			hold := 18 + rand.Intn(11) // 18-28 ms realistic key hold
+			time.Sleep(time.Duration(hold) * time.Millisecond)
+		}
 		if err := d.emit(EvKey, km.Code, 0); err != nil {
 			return err
 		}
@@ -234,6 +296,16 @@ func (d *Device) TypeText(text string) error {
 		if err := d.sync(); err != nil {
 			return err
 		}
+		if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
+			// Natural ±25% jitter plus a slight pause on spaces or repeated letters.
+			jitter := delayMs/4 + 1
+			pause := delayMs - delayMs/8 + rand.Intn(jitter)
+			if r == ' ' || r == prev {
+				pause += 12 + rand.Intn(10)
+			}
+			time.Sleep(time.Duration(pause) * time.Millisecond)
+		}
+		prev = r
 	}
 	return nil
 }
@@ -269,32 +341,164 @@ func (d *Device) KeyCombo(combo string) error {
 }
 
 // MoveRel moves the mouse cursor relatively by (dx, dy).
+// Moves with max(|dx|, |dy|) > 20 are smoothly interpolated using cubicEase
+// while ensuring integer step deltas sum to the exact (dx, dy).
 func (d *Device) MoveRel(dx, dy int32) error {
-	if dx != 0 {
-		if err := d.emit(EvRel, RelX, dx); err != nil {
+	absDX := int64(dx)
+	if absDX < 0 {
+		absDX = -absDX
+	}
+	absDY := int64(dy)
+	if absDY < 0 {
+		absDY = -absDY
+	}
+	maxAbs := absDX
+	if absDY > maxAbs {
+		maxAbs = absDY
+	}
+
+	if maxAbs <= 20 {
+		if dx != 0 {
+			if err := d.emit(EvRel, RelX, dx); err != nil {
+				return err
+			}
+		}
+		if dy != 0 {
+			if err := d.emit(EvRel, RelY, dy); err != nil {
+				return err
+			}
+		}
+		return d.sync()
+	}
+
+	dist := math.Hypot(float64(dx), float64(dy))
+	steps := int(math.Round(dist / 20.0))
+	if steps < 12 {
+		steps = 12
+	}
+	if steps > 40 {
+		steps = 40
+	}
+
+	var prevX, prevY int32
+	for i := 1; i <= steps; i++ {
+		t := cubicEase(float64(i) / float64(steps))
+		var curX, curY int32
+		if i == steps {
+			curX, curY = dx, dy
+		} else {
+			curX = int32(math.Round(float64(dx) * t))
+			curY = int32(math.Round(float64(dy) * t))
+		}
+		stepDX := curX - prevX
+		stepDY := curY - prevY
+		prevX, prevY = curX, curY
+
+		if stepDX == 0 && stepDY == 0 {
+			continue
+		}
+		if stepDX != 0 {
+			if err := d.emit(EvRel, RelX, stepDX); err != nil {
+				return err
+			}
+		}
+		if stepDY != 0 {
+			if err := d.emit(EvRel, RelY, stepDY); err != nil {
+				return err
+			}
+		}
+		if err := d.sync(); err != nil {
 			return err
 		}
-	}
-	if dy != 0 {
-		if err := d.emit(EvRel, RelY, dy); err != nil {
-			return err
+		if !d.DryRun && i < steps {
+			stepMs := 4 + rand.Intn(4) // 4-7 ms
+			time.Sleep(time.Duration(stepMs) * time.Millisecond)
 		}
 	}
-	return d.sync()
+	return nil
 }
 
-// MoveAbs moves the mouse cursor to pixel coordinates (x, y) scaled to 0..32767
-// using screen dimensions (screenW, screenH). If screenW or screenH <= 0, x/y are used directly.
+// cubicEase evaluates F(delta) = a*delta^3 + b*delta^2 + c*delta on [0, 1],
+// matching a concave-down ballistic deceleration curve: F(0)=0, F(1)=1, F'(1)=0.
+func cubicEase(delta float64) float64 {
+	if delta <= 0 {
+		return 0
+	}
+	if delta >= 1 {
+		return 1
+	}
+	const (
+		a = 0.2
+		b = -1.4
+		c = 2.2
+	)
+	return ((a*delta+b)*delta + c) * delta
+}
+
+// MoveAbs moves the mouse cursor smoothly to pixel coordinates (x, y) scaled to 0..32767
+// using the cubic polynomial trajectory F(delta) = a*delta^3 + b*delta^2 + c*delta.
+// If screenW or screenH <= 0, x/y are used directly.
 func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
-	ax := scaleAbs(x, screenW)
-	ay := scaleAbs(y, screenH)
-	if err := d.emit(EvAbs, AbsX, ax); err != nil {
-		return err
+	startX, startY := float64(d.cursorX), float64(d.cursorY)
+	if !d.hasCursor {
+		startX, startY = 0, 0
 	}
-	if err := d.emit(EvAbs, AbsY, ay); err != nil {
-		return err
+	endX, endY := float64(x), float64(y)
+	dx := endX - startX
+	dy := endY - startY
+	dist := math.Hypot(dx, dy)
+
+	steps := int(math.Round(dist / 20.0))
+	if steps < 12 {
+		steps = 12
 	}
-	return d.sync()
+	if steps > 40 {
+		steps = 40
+	}
+
+	// Subtle perpendicular arc so movement isn't a robotic straight line.
+	arcAmp := math.Min(dist*0.04, 18.0)
+	var perpX, perpY float64
+	if dist > 1 {
+		perpX = -dy / dist
+		perpY = dx / dist
+		if !d.DryRun && rand.Intn(2) == 0 {
+			arcAmp = -arcAmp
+		}
+	}
+
+	for i := 1; i <= steps; i++ {
+		delta := float64(i) / float64(steps)
+		t := cubicEase(delta)
+		var curX, curY float64
+		if i == steps {
+			curX, curY = endX, endY
+		} else {
+			arc := arcAmp * 4.0 * delta * (1.0 - delta)
+			curX = startX + dx*t + perpX*arc
+			curY = startY + dy*t + perpY*arc
+		}
+		ax := scaleAbs(int32(math.Round(curX)), screenW)
+		ay := scaleAbs(int32(math.Round(curY)), screenH)
+		if err := d.emit(EvAbs, AbsX, ax); err != nil {
+			return err
+		}
+		if err := d.emit(EvAbs, AbsY, ay); err != nil {
+			return err
+		}
+		if err := d.sync(); err != nil {
+			return err
+		}
+		if !d.DryRun && i < steps {
+			stepMs := 5 + rand.Intn(4)
+			time.Sleep(time.Duration(stepMs) * time.Millisecond)
+		}
+	}
+
+	d.cursorX = x
+	d.cursorY = y
+	d.hasCursor = true
+	return nil
 }
 
 // ClickAt moves the cursor to (x, y) on a (screenW x screenH) display and clicks button.

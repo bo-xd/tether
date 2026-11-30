@@ -239,6 +239,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	fs := flag.NewFlagSet("input", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
+	delayMs := fs.Int("delay-ms", -1, "inter-key delay in ms for type (-1 uses human-paced default)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -246,6 +247,141 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	if len(rest) == 0 {
 		fmt.Fprintln(stderr, "input: missing action (type|key|move|click|scroll)")
 		return 2
+	}
+
+	req := tray.InputRequest{Kind: rest[0]}
+	switch rest[0] {
+	case "type":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "input type: missing text")
+			return 2
+		}
+		req.Text = strings.Join(rest[1:], " ")
+		if *delayMs >= 0 {
+			d := *delayMs
+			req.DelayMs = &d
+		}
+	case "key":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "input key: missing combo")
+			return 2
+		}
+		req.Combo = rest[1]
+	case "move":
+		if len(rest) < 3 {
+			fmt.Fprintln(stderr, "input move: expected <dx> <dy>")
+			return 2
+		}
+		dx, errX := strconv.ParseInt(rest[1], 10, 32)
+		dy, errY := strconv.ParseInt(rest[2], 10, 32)
+		if errX != nil || errY != nil {
+			fmt.Fprintln(stderr, "input move: dx and dy must be integers")
+			return 2
+		}
+		req.DX = int32(dx)
+		req.DY = int32(dy)
+	case "move-abs":
+		if len(rest) < 3 || len(rest) == 4 {
+			fmt.Fprintln(stderr, "input move-abs: expected <x> <y> [<w> <h>]")
+			return 2
+		}
+		x, ex := strconv.ParseInt(rest[1], 10, 32)
+		y, ey := strconv.ParseInt(rest[2], 10, 32)
+		if ex != nil || ey != nil {
+			fmt.Fprintln(stderr, "input move-abs: x, y must be integers")
+			return 2
+		}
+		var w, h int64
+		if len(rest) >= 5 {
+			var ew, eh error
+			w, ew = strconv.ParseInt(rest[3], 10, 32)
+			h, eh = strconv.ParseInt(rest[4], 10, 32)
+			if ew != nil || eh != nil {
+				fmt.Fprintln(stderr, "input move-abs: w, h must be integers")
+				return 2
+			}
+		}
+		rw, rh, errResolve := resolveDesktopBounds(ctx, int32(w), int32(h))
+		if errResolve != nil {
+			fmt.Fprintf(stderr, "%v\n", errResolve)
+			return 1
+		}
+		req.X = int32(x)
+		req.Y = int32(y)
+		req.ScreenW = rw
+		req.ScreenH = rh
+	case "click":
+		req.Button = "left"
+		if len(rest) >= 2 {
+			req.Button = rest[1]
+		}
+	case "click-at":
+		if len(rest) < 3 {
+			fmt.Fprintln(stderr, "input click-at: expected <x> <y> [<w> <h>] [button]")
+			return 2
+		}
+		x, ex := strconv.ParseInt(rest[1], 10, 32)
+		y, ey := strconv.ParseInt(rest[2], 10, 32)
+		if ex != nil || ey != nil {
+			fmt.Fprintln(stderr, "input click-at: x, y must be integers")
+			return 2
+		}
+		var w, h int64
+		btn := "left"
+		switch {
+		case len(rest) == 4:
+			if _, errInt := strconv.ParseInt(rest[3], 10, 32); errInt == nil {
+				fmt.Fprintln(stderr, "input click-at: expected <x> <y> [<w> <h>] [button]")
+				return 2
+			}
+			btn = rest[3]
+		case len(rest) >= 5:
+			var ew, eh error
+			w, ew = strconv.ParseInt(rest[3], 10, 32)
+			h, eh = strconv.ParseInt(rest[4], 10, 32)
+			if ew != nil || eh != nil {
+				fmt.Fprintln(stderr, "input click-at: w, h must be integers")
+				return 2
+			}
+			if len(rest) >= 6 {
+				btn = rest[5]
+			}
+		}
+		rw, rh, errResolve := resolveDesktopBounds(ctx, int32(w), int32(h))
+		if errResolve != nil {
+			fmt.Fprintf(stderr, "%v\n", errResolve)
+			return 1
+		}
+		req.X = int32(x)
+		req.Y = int32(y)
+		req.ScreenW = rw
+		req.ScreenH = rh
+		req.Button = btn
+	case "scroll":
+		if len(rest) < 2 {
+			fmt.Fprintln(stderr, "input scroll: expected <delta>")
+			return 2
+		}
+		delta, errD := strconv.ParseInt(rest[1], 10, 32)
+		if errD != nil {
+			fmt.Fprintln(stderr, "input scroll: delta must be an integer")
+			return 2
+		}
+		req.Delta = int32(delta)
+	default:
+		fmt.Fprintf(stderr, "input: unknown action %q\n", rest[0])
+		return 2
+	}
+
+	if !*dryRun {
+		if handled, err := tray.ForwardInput(ctx, "", req); handled {
+			if err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			fmt.Fprintln(stdout, "ok")
+			return 0
+		}
 	}
 
 	if pm != nil {
@@ -266,86 +402,15 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	}
 	defer dev.Close()
 
-	switch rest[0] {
-	case "type":
-		if len(rest) < 2 {
-			fmt.Fprintln(stderr, "input type: missing text")
-			return 2
+	if !*dryRun {
+		if hc, err := hypr.NewClient(); err == nil {
+			if cx, cy, err := hc.CursorPos(ctx); err == nil {
+				dev.SetCursorPos(cx, cy)
+			}
 		}
-		err = dev.TypeText(strings.Join(rest[1:], " "))
-	case "key":
-		if len(rest) < 2 {
-			fmt.Fprintln(stderr, "input key: missing combo")
-			return 2
-		}
-		err = dev.KeyCombo(rest[1])
-	case "move":
-		if len(rest) < 3 {
-			fmt.Fprintln(stderr, "input move: expected <dx> <dy>")
-			return 2
-		}
-		dx, errX := strconv.ParseInt(rest[1], 10, 32)
-		dy, errY := strconv.ParseInt(rest[2], 10, 32)
-		if errX != nil || errY != nil {
-			fmt.Fprintln(stderr, "input move: dx and dy must be integers")
-			return 2
-		}
-		err = dev.MoveRel(int32(dx), int32(dy))
-	case "move-abs":
-		if len(rest) < 5 {
-			fmt.Fprintln(stderr, "input move-abs: expected <x> <y> <w> <h>")
-			return 2
-		}
-		x, ex := strconv.ParseInt(rest[1], 10, 32)
-		y, ey := strconv.ParseInt(rest[2], 10, 32)
-		w, ew := strconv.ParseInt(rest[3], 10, 32)
-		h, eh := strconv.ParseInt(rest[4], 10, 32)
-		if ex != nil || ey != nil || ew != nil || eh != nil {
-			fmt.Fprintln(stderr, "input move-abs: x, y, w, h must be integers")
-			return 2
-		}
-		err = dev.MoveAbs(int32(x), int32(y), int32(w), int32(h))
-	case "click":
-		btn := "left"
-		if len(rest) >= 2 {
-			btn = rest[1]
-		}
-		err = dev.Click(btn)
-	case "click-at":
-		if len(rest) < 5 {
-			fmt.Fprintln(stderr, "input click-at: expected <x> <y> <w> <h> [button]")
-			return 2
-		}
-		x, ex := strconv.ParseInt(rest[1], 10, 32)
-		y, ey := strconv.ParseInt(rest[2], 10, 32)
-		w, ew := strconv.ParseInt(rest[3], 10, 32)
-		h, eh := strconv.ParseInt(rest[4], 10, 32)
-		if ex != nil || ey != nil || ew != nil || eh != nil {
-			fmt.Fprintln(stderr, "input click-at: x, y, w, h must be integers")
-			return 2
-		}
-		btn := "left"
-		if len(rest) >= 6 {
-			btn = rest[5]
-		}
-		err = dev.ClickAt(int32(x), int32(y), int32(w), int32(h), btn)
-	case "scroll":
-		if len(rest) < 2 {
-			fmt.Fprintln(stderr, "input scroll: expected <delta>")
-			return 2
-		}
-		delta, errD := strconv.ParseInt(rest[1], 10, 32)
-		if errD != nil {
-			fmt.Fprintln(stderr, "input scroll: delta must be an integer")
-			return 2
-		}
-		err = dev.Scroll(int32(delta))
-	default:
-		fmt.Fprintf(stderr, "input: unknown action %q\n", rest[0])
-		return 2
 	}
 
-	if err != nil {
+	if err := tray.ExecuteInput(dev, req); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
@@ -402,17 +467,55 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 		_ = json.NewEncoder(stdout).Encode(targets)
 		return 0
 	case "navigate", "eval", "dom-summary", "screenshot":
-		if len(rest) < 2 {
-			fmt.Fprintf(stderr, "cdp %s: missing target id\n", rest[0])
-			return 2
+		var targetQuery, navURL, evalExpr, shotPath string
+		switch rest[0] {
+		case "dom-summary":
+			if len(rest) >= 2 {
+				targetQuery = rest[1]
+			}
+		case "eval":
+			if len(rest) < 2 {
+				fmt.Fprintln(stderr, "cdp eval: missing expression")
+				return 2
+			}
+			if len(rest) == 2 {
+				evalExpr = rest[1]
+			} else {
+				targetQuery = rest[1]
+				evalExpr = strings.Join(rest[2:], " ")
+			}
+		case "screenshot":
+			if len(rest) < 2 {
+				fmt.Fprintln(stderr, "cdp screenshot: missing output path")
+				return 2
+			}
+			if len(rest) == 2 {
+				shotPath = rest[1]
+			} else {
+				targetQuery = rest[1]
+				shotPath = rest[2]
+			}
+		case "navigate":
+			if len(rest) < 2 {
+				fmt.Fprintln(stderr, "cdp navigate: missing url")
+				return 2
+			}
+			if len(rest) == 2 {
+				if strings.Contains(rest[1], "://") || rest[1] == "about:blank" {
+					navURL = rest[1]
+				} else {
+					fmt.Fprintln(stderr, "cdp navigate: missing url")
+					return 2
+				}
+			} else {
+				targetQuery = rest[1]
+				navURL = rest[2]
+			}
 		}
+
 		isMut := rest[0] == "navigate" || rest[0] == "eval"
-		targetURL := ""
-		if rest[0] == "navigate" && len(rest) >= 3 {
-			targetURL = rest[2]
-		}
 		if pm != nil {
-			if err := pm.CheckCDP(rest[0], targetURL, isMut); err != nil {
+			if err := pm.CheckCDP(rest[0], navURL, isMut); err != nil {
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
 			}
@@ -422,23 +525,16 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 			}
 		}
 
-		targets, err := cdp.ListTargets(ctx, baseURL)
+		target, err := cdp.ResolveTarget(ctx, baseURL, targetQuery)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
 		}
-		var wsURL string
-		for _, t := range targets {
-			if t.ID == rest[1] {
-				wsURL = t.WebSocketDebuggerURL
-				break
-			}
-		}
-		if wsURL == "" {
-			fmt.Fprintf(stderr, "cdp: target %q not found\n", rest[1])
+		if target.WebSocketDebuggerURL == "" {
+			fmt.Fprintf(stderr, "cdp: target %q has no websocket debugger url\n", target.ID)
 			return 1
 		}
-		conn, err := cdp.Connect(ctx, wsURL)
+		conn, err := cdp.Connect(ctx, target.WebSocketDebuggerURL)
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
@@ -447,22 +543,14 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 
 		switch rest[0] {
 		case "navigate":
-			if len(rest) < 3 {
-				fmt.Fprintln(stderr, "cdp navigate: missing url")
-				return 2
-			}
-			res, err := conn.Navigate(ctx, rest[2])
+			res, err := conn.Navigate(ctx, navURL)
 			if err != nil {
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
 			}
 			fmt.Fprintf(stdout, "%s\n", res)
 		case "eval":
-			if len(rest) < 3 {
-				fmt.Fprintln(stderr, "cdp eval: missing expression")
-				return 2
-			}
-			res, err := conn.Evaluate(ctx, strings.Join(rest[2:], " "))
+			res, err := conn.Evaluate(ctx, evalExpr)
 			if err != nil {
 				fmt.Fprintf(stderr, "%v\n", err)
 				return 1
@@ -476,12 +564,8 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 			}
 			fmt.Fprintf(stdout, "%s\n", res)
 		case "screenshot":
-			if len(rest) < 3 {
-				fmt.Fprintln(stderr, "cdp screenshot: missing output path")
-				return 2
-			}
 			format := "jpeg"
-			if strings.HasSuffix(strings.ToLower(rest[2]), ".png") {
+			if strings.HasSuffix(strings.ToLower(shotPath), ".png") {
 				format = "png"
 			}
 			b64, err := conn.CaptureScreenshot(ctx, &cdp.ScreenshotOptions{Format: format, Quality: 60})
@@ -494,11 +578,11 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 				fmt.Fprintf(stderr, "decode screenshot: %v\n", err)
 				return 1
 			}
-			if err := os.WriteFile(rest[2], raw, 0644); err != nil {
+			if err := os.WriteFile(shotPath, raw, 0644); err != nil {
 				fmt.Fprintf(stderr, "write screenshot: %v\n", err)
 				return 1
 			}
-			fmt.Fprintf(stdout, "saved %s (%d bytes)\n", rest[2], len(raw))
+			fmt.Fprintf(stdout, "saved %s (%d bytes)\n", shotPath, len(raw))
 		}
 		return 0
 	default:
@@ -524,6 +608,27 @@ func checkActiveWindowCLI(ctx context.Context, pm *policy.Manager) error {
 		return fmt.Errorf("policy denied: active window %q is restricted", win.Class)
 	}
 	return nil
+}
+
+func resolveDesktopBounds(ctx context.Context, w, h int32) (int32, int32, error) {
+	if w > 0 && h > 0 {
+		return w, h, nil
+	}
+	hc, err := hypr.NewClient()
+	if err != nil {
+		return 0, 0, fmt.Errorf("auto-resolve screen bounds: %w", err)
+	}
+	bw, bh, err := hc.DesktopBounds(ctx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("auto-resolve screen bounds: %w", err)
+	}
+	if w <= 0 {
+		w = bw
+	}
+	if h <= 0 {
+		h = bh
+	}
+	return w, h, nil
 }
 
 func cmdScreen(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {

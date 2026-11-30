@@ -109,11 +109,39 @@ func TestTranslateDispatcher(t *testing.T) {
 		{"togglefloating", nil, "hl.dsp.window.float()"},
 		{"movetoworkspace", []string{"4"}, "hl.dsp.window.move({ workspace = 4 })"},
 		{"cyclenext", nil, "hl.dsp.window.cycle_next()"},
+		{"focuswindow", []string{"address:0x55a1b2c3"}, `hl.dsp.focus({ window = "address:0x55a1b2c3" })`},
+		{"focuswindow", []string{`title:foo "bar"\baz`}, `hl.dsp.focus({ window = "title:foo \"bar\"\\baz" })`},
+		{"exec", []string{"printf '\x01\n'"}, `hl.dsp.exec_cmd("printf '\001\n'")`},
 	}
 	for _, tc := range cases {
 		if got := TranslateDispatcher(tc.disp, tc.args...); got != tc.want {
 			t.Errorf("TranslateDispatcher(%q, %v) = %q, want %q", tc.disp, tc.args, got, tc.want)
 		}
+	}
+}
+
+func TestDesktopBounds(t *testing.T) {
+	sock := startMockHyprSocket(t, func(cmd string) string {
+		if cmd == "j/monitors" {
+			return `[{"id":0,"x":0,"y":0,"width":2880,"height":1800},{"id":1,"x":2880,"y":200,"width":1920,"height":1080}]`
+		}
+		return "unknown"
+	})
+	c := &Client{SocketPath: sock, Timeout: time.Second}
+	w, h, err := c.DesktopBounds(context.Background())
+	if err != nil {
+		t.Fatalf("DesktopBounds failed: %v", err)
+	}
+	if w != 4800 || h != 1800 {
+		t.Fatalf("DesktopBounds = (%d, %d), want (4800, 1800)", w, h)
+	}
+
+	emptySock := startMockHyprSocket(t, func(cmd string) string {
+		return `[]`
+	})
+	ec := &Client{SocketPath: emptySock, Timeout: time.Second}
+	if _, _, err := ec.DesktopBounds(context.Background()); err == nil {
+		t.Fatal("expected error for empty monitors")
 	}
 }
 

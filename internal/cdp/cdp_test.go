@@ -187,3 +187,49 @@ func TestCDPClientAndWS(t *testing.T) {
 		t.Fatalf("CaptureScreenshot clip failed: %v, %q", err, clipShot)
 	}
 }
+
+func TestResolveTarget(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/json/list" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`[
+			{"id":"sw1","title":"Service Worker","type":"service_worker","url":"https://example.com/sw.js","webSocketDebuggerUrl":""},
+			{"id":"p1","title":"Example Docs","type":"page","url":"https://example.com/docs","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/p1"},
+			{"id":"p2","title":"GitHub Dashboard","type":"page","url":"https://github.com/dashboard","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/p2"}
+		]`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// Empty query -> first page target (skips service_worker).
+	got, err := ResolveTarget(ctx, srv.URL, "")
+	if err != nil || got.ID != "p1" {
+		t.Fatalf("ResolveTarget(\"\") = %+v, %v; want p1", got, err)
+	}
+
+	// Exact ID match (including non-page if explicitly requested by ID).
+	got, err = ResolveTarget(ctx, srv.URL, "p2")
+	if err != nil || got.ID != "p2" {
+		t.Fatalf("ResolveTarget(\"p2\") = %+v, %v; want p2", got, err)
+	}
+
+	// Case-insensitive title substring.
+	got, err = ResolveTarget(ctx, srv.URL, "github")
+	if err != nil || got.ID != "p2" {
+		t.Fatalf("ResolveTarget(\"github\") = %+v, %v; want p2", got, err)
+	}
+
+	// Case-insensitive URL substring prefers page over service_worker.
+	got, err = ResolveTarget(ctx, srv.URL, "EXAMPLE.COM")
+	if err != nil || got.ID != "p1" {
+		t.Fatalf("ResolveTarget(\"EXAMPLE.COM\") = %+v, %v; want p1", got, err)
+	}
+
+	// Not found.
+	if _, err := ResolveTarget(ctx, srv.URL, "nonexistent"); err == nil {
+		t.Fatal("expected error for nonexistent target")
+	}
+}

@@ -61,6 +61,44 @@ func FilterTargets(targets []Target, verbose bool) []Target {
 	return out
 }
 
+// ResolveTarget selects a target from /json/list:
+// - when targetOrQuery is empty, it returns the first "page" target
+// - otherwise it matches by exact ID, or by case-insensitive URL/title substring (preferring "page" targets).
+func ResolveTarget(ctx context.Context, baseURL, targetOrQuery string) (*Target, error) {
+	targets, err := ListTargets(ctx, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if targetOrQuery == "" {
+		for i := range targets {
+			if targets[i].Type == "page" {
+				t := targets[i]
+				return &t, nil
+			}
+		}
+		return nil, fmt.Errorf("cdp: no page targets found")
+	}
+	for i := range targets {
+		if targets[i].ID == targetOrQuery {
+			t := targets[i]
+			return &t, nil
+		}
+	}
+	q := strings.ToLower(targetOrQuery)
+	for _, wantPage := range []bool{true, false} {
+		for i := range targets {
+			if wantPage && targets[i].Type != "page" {
+				continue
+			}
+			if strings.Contains(strings.ToLower(targets[i].URL), q) || strings.Contains(strings.ToLower(targets[i].Title), q) {
+				t := targets[i]
+				return &t, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("cdp: target %q not found", targetOrQuery)
+}
+
 func httpGetJSON(ctx context.Context, endpoint string) (json.RawMessage, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {

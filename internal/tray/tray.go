@@ -12,7 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"tether/internal/hypr"
 	"tether/internal/policy"
+	"tether/internal/uinput"
 )
 
 // DefaultSocketPath returns $XDG_RUNTIME_DIR/tether.sock (or /tmp/tether-<uid>.sock).
@@ -190,13 +192,31 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 
 // --- Unix Control Socket Server (newline-delimited JSON RPC) ---
 
+// InputRequest describes a virtual input action forwarded over tether.sock.
+type InputRequest struct {
+	Kind    string `json:"kind"` // "type", "key", "move", "move-abs", "click", "click-at", "scroll"
+	Text    string `json:"text,omitempty"`
+	DelayMs *int   `json:"delay_ms,omitempty"`
+	Combo   string `json:"combo,omitempty"`
+	DX      int32  `json:"dx,omitempty"`
+	DY      int32  `json:"dy,omitempty"`
+	X       int32  `json:"x,omitempty"`
+	Y       int32  `json:"y,omitempty"`
+	ScreenW int32  `json:"screen_w,omitempty"`
+	ScreenH int32  `json:"screen_h,omitempty"`
+	Button  string `json:"button,omitempty"`
+	Delta   int32  `json:"delta,omitempty"`
+	DryRun  bool   `json:"dry_run,omitempty"`
+}
+
 // ControlRequest is a single newline-delimited JSON RPC request on tether.sock.
 type ControlRequest struct {
-	Op      string `json:"op"` // "get_state", "record_audit", "reload"
-	Tool    string `json:"tool,omitempty"`
-	Action  string `json:"action,omitempty"`
-	Allowed bool   `json:"allowed,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	Op      string        `json:"op"` // "get_state", "record_audit", "reload", "input"
+	Tool    string        `json:"tool,omitempty"`
+	Action  string        `json:"action,omitempty"`
+	Allowed bool          `json:"allowed,omitempty"`
+	Reason  string        `json:"reason,omitempty"`
+	Input   *InputRequest `json:"input,omitempty"`
 }
 
 // ControlResponse is the JSON RPC reply on tether.sock.
@@ -213,6 +233,9 @@ type ControlServer struct {
 	mgr      *policy.Manager
 	onAudit  func(tool string, ts time.Time)
 	onReload func()
+
+	uinputMu  sync.Mutex
+	uinputDev *uinput.Device
 }
 
 // StartControlServer binds a Unix socket at path (removing any stale socket file).
@@ -238,10 +261,16 @@ func StartControlServer(path string, mgr *policy.Manager, onAudit func(tool stri
 	return cs, nil
 }
 
-// Close closes the socket listener and removes the socket file.
+// Close closes the socket listener, removes the socket file, and closes any persistent uinput device.
 func (cs *ControlServer) Close() error {
 	err := cs.ln.Close()
 	_ = os.Remove(cs.path)
+	cs.uinputMu.Lock()
+	if cs.uinputDev != nil {
+		_ = cs.uinputDev.Close()
+		cs.uinputDev = nil
+	}
+	cs.uinputMu.Unlock()
 	return err
 }
 
@@ -303,7 +332,156 @@ func (cs *ControlServer) dispatch(req ControlRequest) ControlResponse {
 		cfg := cs.mgr.Config()
 		return ControlResponse{OK: true, Config: &cfg}
 
+	case "input":
+		return cs.handleInput(req.Input)
+
 	default:
 		return ControlResponse{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)}
 	}
+}
+
+func (cs *ControlServer) recordInputAudit(action string, allowed bool, reason string) {
+	if cs.mgr != nil {
+		cs.mgr.RecordAudit("uinput", action, allowed, reason)
+	}
+	if cs.onAudit != nil {
+		cs.onAudit("uinput", time.Now())
+	}
+}
+
+func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
+	if req == nil || req.Kind == "" {
+		return ControlResponse{OK: false, Error: "input: missing action"}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if cs.mgr != nil {
+		if err := cs.mgr.CheckUinput(req.Kind); err != nil {
+			cs.recordInputAudit(req.Kind, false, err.Error())
+			return ControlResponse{OK: false, Error: err.Error()}
+		}
+		if hc, err := hypr.NewClient(); err == nil {
+			if raw, err := hc.ActiveWindow(ctx); err == nil {
+				var win struct {
+					Class string `json:"class"`
+					Title string `json:"title"`
+				}
+				if json.Unmarshal(raw, &win) == nil && cs.mgr.IsWindowDenied(win.Class, win.Title) {
+					err := fmt.Errorf("policy denied: active window %q is restricted", win.Class)
+					cs.recordInputAudit(req.Kind, false, err.Error())
+					return ControlResponse{OK: false, Error: err.Error()}
+				}
+			}
+		}
+	}
+
+	cs.uinputMu.Lock()
+	defer cs.uinputMu.Unlock()
+
+	if cs.uinputDev == nil {
+		d, err := uinput.OpenVirtualDevice("tether-tray", req.DryRun)
+		if err != nil {
+			cs.recordInputAudit(req.Kind, false, err.Error())
+			return ControlResponse{OK: false, Error: err.Error()}
+		}
+		cs.uinputDev = d
+	}
+
+	if !req.DryRun {
+		if hc, err := hypr.NewClient(); err == nil {
+			if cx, cy, err := hc.CursorPos(ctx); err == nil {
+				cs.uinputDev.SetCursorPos(cx, cy)
+			}
+		}
+	}
+
+	if err := ExecuteInput(cs.uinputDev, *req); err != nil {
+		cs.recordInputAudit(req.Kind, false, err.Error())
+		return ControlResponse{OK: false, Error: err.Error()}
+	}
+
+	cs.recordInputAudit(req.Kind, true, "")
+	return ControlResponse{OK: true}
+}
+
+// ExecuteInput runs an InputRequest against an open uinput.Device.
+func ExecuteInput(dev *uinput.Device, req InputRequest) error {
+	switch req.Kind {
+	case "type":
+		if req.DelayMs != nil && *req.DelayMs >= 0 {
+			return dev.TypeTextWithDelay(req.Text, *req.DelayMs)
+		}
+		return dev.TypeText(req.Text)
+	case "key":
+		return dev.KeyCombo(req.Combo)
+	case "move":
+		return dev.MoveRel(req.DX, req.DY)
+	case "move-abs":
+		return dev.MoveAbs(req.X, req.Y, req.ScreenW, req.ScreenH)
+	case "click":
+		btn := req.Button
+		if btn == "" {
+			btn = "left"
+		}
+		return dev.Click(btn)
+	case "click-at":
+		btn := req.Button
+		if btn == "" {
+			btn = "left"
+		}
+		return dev.ClickAt(req.X, req.Y, req.ScreenW, req.ScreenH, btn)
+	case "scroll":
+		return dev.Scroll(req.Delta)
+	default:
+		return fmt.Errorf("input: unknown action %q", req.Kind)
+	}
+}
+
+// ForwardInput sends an InputRequest over the tray control socket.
+// If the tray socket is not running (dial error), it returns (false, nil) so callers can fall back.
+// If the tray socket is reachable, it returns (true, err) where err reflects the server's response.
+func ForwardInput(ctx context.Context, sockPath string, req InputRequest) (bool, error) {
+	if sockPath == "" {
+		sockPath = DefaultSocketPath()
+	}
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return false, nil
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	}
+
+	payload, err := json.Marshal(ControlRequest{
+		Op:    "input",
+		Input: &req,
+	})
+	if err != nil {
+		return true, err
+	}
+	payload = append(payload, '\n')
+	if _, err := conn.Write(payload); err != nil {
+		return true, err
+	}
+
+	reader := bufio.NewReader(conn)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		return true, err
+	}
+	var resp ControlResponse
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return true, err
+	}
+	if !resp.OK {
+		return true, errors.New(resp.Error)
+	}
+	return true, nil
 }
