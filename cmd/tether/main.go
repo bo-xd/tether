@@ -240,6 +240,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
 	delayMs := fs.Int("delay-ms", -1, "inter-key delay in ms for type (-1 uses human-paced default)")
+	expectWindow := fs.String("expect-window", "", "abort unless active window class/title contains this substring")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -249,7 +250,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 		return 2
 	}
 
-	req := tray.InputRequest{Kind: rest[0]}
+	req := tray.InputRequest{Kind: rest[0], ExpectWindow: *expectWindow}
 	switch rest[0] {
 	case "type":
 		if len(rest) < 2 {
@@ -403,6 +404,17 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	defer dev.Close()
 
 	if !*dryRun {
+		if *expectWindow != "" {
+			hc, err := hypr.NewClient()
+			if err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			if err := hc.CheckActiveWindowMatches(ctx, *expectWindow); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+		}
 		if hc, err := hypr.NewClient(); err == nil {
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
 				dev.SetCursorPos(cx, cy)

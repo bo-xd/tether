@@ -42,8 +42,8 @@ Notes:
 ## Autonomous GUI Loop
 
 1. Inspect state: `hypr_activewindow` / `hypr_clients`, or `screen_capture` (`active_window: true`, `scale: 0.5`).
-2. Verify focus before input: Confirm `hypr_activewindow` is the intended window on the expected monitor before sending `input_click_at` or `input_type` so clicks never hit background media or another workspace.
-3. Act: Use `input_click_at` (`x`, `y`, optional `screen_w`, `screen_h`) or `input_sequence` (`move_abs`, `click_at`, `type`, `key`, `sleep_ms`).
+2. Verify focus before input: Confirm `hypr_activewindow` is the intended window on the expected monitor, and pass `--expect-window <substr>` (CLI) or `expect_window` (MCP) so `tether` aborts automatically if focus changes or the window isn't present.
+3. Act one step at a time: Never chain blind multi-step `click-at` / `type` shell scripts without re-checking `hypr_activewindow` or `screen_capture` between steps.
 4. Verify: Re-check `hypr_activewindow`, `screen_capture`, or `clipboard_get`.
 
 ## Real Browser Workflow (Portable)

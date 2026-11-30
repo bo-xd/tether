@@ -320,7 +320,8 @@ func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) 
 
 func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var base struct {
-		DryRun bool `json:"dry_run"`
+		DryRun       bool   `json:"dry_run"`
+		ExpectWindow string `json:"expect_window"`
 	}
 	_ = json.Unmarshal(rawArgs, &base)
 
@@ -354,6 +355,15 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 			s.uinputDev = d
 		}
 		dev = s.uinputDev
+		if base.ExpectWindow != "" {
+			hc, err := hypr.NewClient()
+			if err != nil {
+				return errTool(err)
+			}
+			if err := hc.CheckActiveWindowMatches(ctx, base.ExpectWindow); err != nil {
+				return errTool(err)
+			}
+		}
 		if hc, err := hypr.NewClient(); err == nil {
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
 				dev.SetCursorPos(cx, cy)

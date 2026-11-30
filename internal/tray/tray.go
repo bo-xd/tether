@@ -204,9 +204,10 @@ type InputRequest struct {
 	Y       int32  `json:"y,omitempty"`
 	ScreenW int32  `json:"screen_w,omitempty"`
 	ScreenH int32  `json:"screen_h,omitempty"`
-	Button  string `json:"button,omitempty"`
-	Delta   int32  `json:"delta,omitempty"`
-	DryRun  bool   `json:"dry_run,omitempty"`
+	Button       string `json:"button,omitempty"`
+	Delta        int32  `json:"delta,omitempty"`
+	ExpectWindow string `json:"expect_window,omitempty"`
+	DryRun       bool   `json:"dry_run,omitempty"`
 }
 
 // ControlRequest is a single newline-delimited JSON RPC request on tether.sock.
@@ -265,6 +266,7 @@ func StartControlServer(path string, mgr *policy.Manager, onAudit func(tool stri
 func (cs *ControlServer) Close() error {
 	err := cs.ln.Close()
 	_ = os.Remove(cs.path)
+
 	cs.uinputMu.Lock()
 	if cs.uinputDev != nil {
 		_ = cs.uinputDev.Close()
@@ -374,6 +376,18 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 					return ControlResponse{OK: false, Error: err.Error()}
 				}
 			}
+		}
+	}
+
+	if !req.DryRun && req.ExpectWindow != "" {
+		hc, err := hypr.NewClient()
+		if err != nil {
+			cs.recordInputAudit(req.Kind, false, err.Error())
+			return ControlResponse{OK: false, Error: err.Error()}
+		}
+		if err := hc.CheckActiveWindowMatches(ctx, req.ExpectWindow); err != nil {
+			cs.recordInputAudit(req.Kind, false, err.Error())
+			return ControlResponse{OK: false, Error: err.Error()}
 		}
 	}
 

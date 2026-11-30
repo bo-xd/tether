@@ -154,6 +154,34 @@ func (c *Client) CursorPos(ctx context.Context) (int32, int32, error) {
 	return pos.X, pos.Y, nil
 }
 
+// CheckActiveWindowMatches verifies that the currently focused Hyprland window's
+// class or title contains substr (case-insensitive). Returns nil if substr is empty.
+func (c *Client) CheckActiveWindowMatches(ctx context.Context, substr string) error {
+	substr = strings.TrimSpace(substr)
+	if substr == "" {
+		return nil
+	}
+	raw, err := c.ActiveWindow(ctx)
+	if err != nil {
+		return fmt.Errorf("hypr: check active window: %w", err)
+	}
+	var win struct {
+		Class string `json:"class"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(raw, &win); err != nil {
+		return fmt.Errorf("hypr: decode active window: %w", err)
+	}
+	if win.Class == "" && win.Title == "" {
+		return fmt.Errorf("expected active window matching %q, but no window is focused", substr)
+	}
+	needle := strings.ToLower(substr)
+	if strings.Contains(strings.ToLower(win.Class), needle) || strings.Contains(strings.ToLower(win.Title), needle) {
+		return nil
+	}
+	return fmt.Errorf("active window %q (%s) does not match expected %q", win.Title, win.Class, substr)
+}
+
 // Dispatch executes a Hyprland dispatcher command, translating legacy dispatchers
 // to Hyprland 0.56.2 Lua expressions when needed.
 func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string) error {
@@ -193,6 +221,8 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", luaQuote(joined))
 	case "focuswindow":
 		return fmt.Sprintf("hl.dsp.focus({ window = %s })", luaQuote(joined))
+	case "focusmonitor":
+		return fmt.Sprintf("hl.dsp.focus({ monitor = %s })", luaQuote(joined))
 	case "killactive":
 		return "hl.dsp.window.close()"
 	case "fullscreen":
