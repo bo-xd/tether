@@ -352,15 +352,6 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		return errTool(fmt.Errorf("unknown input tool: %s", name))
 	}
 
-	if !req.DryRun && s.TraySocket != "" {
-		if handled, err := tray.ForwardInput(ctx, s.TraySocket, req); handled {
-			if err != nil {
-				return errTool(err)
-			}
-			return okTool("ok")
-		}
-	}
-
 	if s.Policy != nil {
 		if err := s.Policy.CheckUinput(name); err != nil {
 			s.pushTrayAudit("uinput", name, false, err.Error())
@@ -369,6 +360,15 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		if err := s.checkActiveWindowAllowed(ctx); err != nil {
 			s.pushTrayAudit("uinput", name, false, err.Error())
 			return errTool(err)
+		}
+	}
+
+	if !req.DryRun && s.TraySocket != "" {
+		if handled, err := tray.ForwardInput(ctx, s.TraySocket, req); handled {
+			if err != nil {
+				return errTool(err)
+			}
+			return okTool("ok")
 		}
 	}
 
@@ -774,14 +774,14 @@ func toolDefinitions() []toolDef {
 		},
 		{Name: "input_type", Description: "Type text", InputSchema: schema(map[string]any{"text": strProp(), "delay_ms": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "text")},
 		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "expect_window": strProp(), "dry_run": boolProp()}, "combo")},
-		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "dx", "dy")},
+		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "speed": numProp(), "expect_window": strProp(), "dry_run": boolProp()}, "dx", "dy")},
 		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "expect_window": strProp(), "dry_run": boolProp()})},
 		{
 			Name:        "input_click_at",
 			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click (auto-resolves bounds; set active_window=true for window-relative)",
 			InputSchema: schema(map[string]any{
 				"x": intProp(), "y": intProp(), "screen_w": intProp(), "screen_h": intProp(),
-				"active_window": boolProp(), "expect_window": strProp(),
+				"active_window": boolProp(), "expect_window": strProp(), "speed": numProp(),
 				"button": strProp(), "dry_run": boolProp(),
 			}, "x", "y"),
 		},
@@ -793,6 +793,7 @@ func toolDefinitions() []toolDef {
 				"steps":         map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 				"active_window": boolProp(),
 				"expect_window": strProp(),
+				"speed":         numProp(),
 				"dry_run":       boolProp(),
 			}, "steps"),
 		},
