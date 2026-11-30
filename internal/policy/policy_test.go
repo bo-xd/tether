@@ -139,3 +139,35 @@ func TestCheckScreenAndClipboard(t *testing.T) {
 		t.Fatal("expected CheckScreen blocked when allow_screen=false")
 	}
 }
+
+func TestCheckCDPAllowDomains(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	m, err := LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := m.Update(func(c *Config) {
+		c.CDPAllowDomains = []string{"example.com", "*.trusted.org"}
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	if err := m.CheckCDP("navigate", "https://example.com/page", true); err != nil {
+		t.Fatalf("expected exact allowed domain permitted, got %v", err)
+	}
+	if err := m.CheckCDP("navigate", "https://sub.example.com:8443/app", true); err != nil {
+		t.Fatalf("expected subdomain of allowed domain permitted, got %v", err)
+	}
+	if err := m.CheckCDP("navigate", "https://api.trusted.org/v1", true); err != nil {
+		t.Fatalf("expected wildcard allowed domain permitted, got %v", err)
+	}
+	if err := m.CheckCDP("navigate", "https://notexample.com/", true); err == nil {
+		t.Fatal("expected suffix-spoofed domain denied")
+	}
+	if err := m.CheckCDP("navigate", "https://evil.com/example.com", true); err == nil {
+		t.Fatal("expected unallowed domain denied")
+	}
+	if err := m.CheckCDP("navigate", "https://bank.example.com/", true); err == nil {
+		t.Fatal("expected deny pattern to override allow domain")
+	}
+}

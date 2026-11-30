@@ -2,9 +2,11 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestRunEcho(t *testing.T) {
@@ -105,5 +107,53 @@ func TestTruncateHeadTail(t *testing.T) {
 	}
 	if strings.Contains(full.Stdout, "truncated") || len(full.Stdout) != 200 {
 		t.Fatalf("expected full 200 bytes, got len=%d", len(full.Stdout))
+	}
+}
+
+func TestRunTimeoutKillsProcessGroup(t *testing.T) {
+	start := time.Now()
+	res, err := Run(context.Background(), Request{
+		Command: "sleep 5; true",
+		Shell:   true,
+		Timeout: 50 * time.Millisecond,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if !res.TimedOut {
+		t.Fatal("expected TimedOut=true")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Run took too long to kill process group: %v", time.Since(start))
+	}
+}
+
+func TestRunContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+	res, err := Run(ctx, Request{
+		Command: "sleep 5; true",
+		Shell:   true,
+		Timeout: 5 * time.Second,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if res.TimedOut {
+		t.Fatal("expected TimedOut=false on parent cancel")
+	}
+}
+
+func TestTruncateHeadTailUTF8Safe(t *testing.T) {
+	in := "aaa" + strings.Repeat("é", 10) + "bbb"
+	out := TruncateHeadTail(in, 8, 100)
+	if !utf8.ValidString(out) {
+		t.Fatalf("TruncateHeadTail produced invalid UTF-8: %q", out)
+	}
+	if !strings.HasPrefix(out, "aaa") || !strings.HasSuffix(out, "bbb") {
+		t.Fatalf("unexpected truncated output: %q", out)
 	}
 }

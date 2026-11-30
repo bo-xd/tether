@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,5 +70,21 @@ func TestCapturePNG(t *testing.T) {
 	}
 	if res.Format != "png" || res.Width != 64 || res.Height != 32 {
 		t.Fatalf("unexpected PNG result: %+v", res)
+	}
+}
+
+func TestCaptureIgnoresInfScale(t *testing.T) {
+	res, err := Capture(context.Background(), Options{
+		Format: "png",
+		Scale:  math.Inf(1),
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(40, 20), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if res.Width != 40 || res.Height != 20 {
+		t.Fatalf("expected 40x20 when scale is +Inf, got %dx%d", res.Width, res.Height)
 	}
 }

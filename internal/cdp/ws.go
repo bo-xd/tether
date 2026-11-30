@@ -13,8 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
+	"time"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -36,14 +36,18 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		return nil, fmt.Errorf("cdp/ws: unsupported scheme %q (expected ws)", u.Scheme)
 	}
 	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += ":80"
+	if u.Port() == "" {
+		host = net.JoinHostPort(u.Hostname(), "80")
 	}
 
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, fmt.Errorf("cdp/ws: dial %s: %w", host, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+		defer func() { _ = conn.SetDeadline(time.Time{}) }()
 	}
 
 	keyBytes := make([]byte, 16)

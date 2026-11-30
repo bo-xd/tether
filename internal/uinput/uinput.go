@@ -1,6 +1,7 @@
 package uinput
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -144,6 +145,9 @@ func OpenVirtualDevice(name string, dryRun bool) (*Device, error) {
 }
 
 func (d *Device) ioctl(req uintptr, arg uintptr) error {
+	if d.file == nil {
+		return errors.New("uinput: device is closed")
+	}
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, d.file.Fd(), req, arg)
 	if errno != 0 {
 		return errno
@@ -228,6 +232,9 @@ func (d *Device) emit(typ, code uint16, value int32) error {
 	if d.DryRun {
 		d.Events = append(d.Events, ev)
 		return nil
+	}
+	if d.file == nil {
+		return errors.New("uinput: device is closed")
 	}
 	buf := unsafe.Slice((*byte)(unsafe.Pointer(&ev)), unsafe.Sizeof(ev))
 	_, err := d.file.Write(buf)

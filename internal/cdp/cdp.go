@@ -220,6 +220,11 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	}
 
 	select {
+	case <-c.closed:
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, fmt.Errorf("cdp: connection closed waiting for %s", method)
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)

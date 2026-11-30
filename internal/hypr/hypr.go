@@ -63,11 +63,29 @@ func (c *Client) Send(ctx context.Context, cmd string) ([]byte, error) {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
 
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
+
 	if _, err := io.WriteString(conn, cmd); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("hypr: write %q: %w", cmd, err)
 	}
 	data, err := io.ReadAll(conn)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("hypr: read response: %w", err)
 	}
 	return data, nil
@@ -234,8 +252,10 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 	case "exec":
 		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", luaQuote(joined))
 	case "workspace":
-		if _, err := strconv.Atoi(joined); err == nil {
-			return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
+		if !strings.HasPrefix(joined, "+") {
+			if _, err := strconv.Atoi(joined); err == nil {
+				return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
+			}
 		}
 		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", luaQuote(joined))
 	case "focuswindow":
@@ -267,8 +287,10 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 	case "togglefloating":
 		return "hl.dsp.window.float()"
 	case "movetoworkspace":
-		if _, err := strconv.Atoi(joined); err == nil {
-			return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
+		if !strings.HasPrefix(joined, "+") {
+			if _, err := strconv.Atoi(joined); err == nil {
+				return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
+			}
 		}
 		return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", luaQuote(joined))
 	case "cyclenext":
@@ -381,6 +403,9 @@ func (c *Client) SubscribeEvents(ctx context.Context, handler func(Event) error)
 	if c.EventSocketPath == "" {
 		return errors.New("hypr: empty event socket path")
 	}
+	if handler == nil {
+		return errors.New("hypr: nil event handler")
+	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", c.EventSocketPath)
 	if err != nil {
@@ -388,10 +413,17 @@ func (c *Client) SubscribeEvents(ctx context.Context, handler func(Event) error)
 	}
 	defer conn.Close()
 
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
+	if ctx.Done() != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+			case <-done:
+			}
+		}()
+	}
 
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {

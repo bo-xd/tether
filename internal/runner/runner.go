@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -64,6 +66,14 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if len(req.Env) > 0 {
 		cmd.Env = append(cmd.Environ(), req.Env...)
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -101,6 +111,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if err != nil {
+		if runCtx.Err() != nil {
+			res.ExitCode = -1
+			return res, runCtx.Err()
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			res.ExitCode = exitErr.ExitCode()
@@ -137,11 +151,21 @@ func TruncateHeadTail(s string, maxBytes, maxLines int) string {
 		if half < 1 {
 			half = 1
 		}
-		omitted := len(s) - 2*half
-		if omitted < 0 {
-			omitted = 0
+		headEnd := half
+		tailStart := len(s) - half
+		if utf8.ValidString(s) {
+			for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+				headEnd--
+			}
+			for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+				tailStart++
+			}
 		}
-		s = fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", s[:half], omitted, s[len(s)-half:])
+		if tailStart < headEnd {
+			tailStart = headEnd
+		}
+		omitted := tailStart - headEnd
+		s = fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", s[:headEnd], omitted, s[tailStart:])
 	}
 	return s
 }

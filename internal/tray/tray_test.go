@@ -290,4 +290,16 @@ func TestControlSocketInputForwarding(t *testing.T) {
 	if closedDev != nil {
 		t.Fatalf("expected uinputDev to be nil after Close, got %v", closedDev)
 	}
+
+	// 6. Calling handleInput after Close() must not reopen a uinput device.
+	resp := srv.handleInput(&InputRequest{Kind: "click", Button: "left", DryRun: true})
+	if resp.OK || resp.Error == "" {
+		t.Fatalf("expected handleInput after Close to fail, got %+v", resp)
+	}
+	srv.uinputMu.Lock()
+	afterCloseDev := srv.uinputDev
+	srv.uinputMu.Unlock()
+	if afterCloseDev != nil {
+		t.Fatalf("expected uinputDev to remain nil after Close, got %v", afterCloseDev)
+	}
 }

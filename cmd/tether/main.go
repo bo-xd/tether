@@ -58,7 +58,7 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 	case "hypr":
 		return cmdHypr(ctx, pm, args[1:], stdout, stderr)
 	case "input":
-		return cmdInput(ctx, pm, args[1:], stdout, stderr)
+		return cmdInput(ctx, pm, args[1:], stdin, stdout, stderr)
 	case "screen":
 		return cmdScreen(ctx, pm, args[1:], stdout, stderr)
 	case "cdp":
@@ -275,7 +275,7 @@ func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 	}
 }
 
-func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
+func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("input", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
@@ -418,7 +418,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 		}
 		rawSeq := rest[1]
 		if rawSeq == "-" {
-			b, errRead := io.ReadAll(os.Stdin)
+			b, errRead := io.ReadAll(stdin)
 			if errRead != nil {
 				fmt.Fprintf(stderr, "input sequence: read stdin: %v\n", errRead)
 				return 2

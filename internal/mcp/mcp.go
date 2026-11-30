@@ -836,6 +836,7 @@ func toolDefinitions() []toolDef {
 				"format":    strProp(),
 				"quality":   intProp(),
 				"scale":     numProp(),
+				"clip":      map[string]any{"type": "object"},
 			}),
 		},
 	}

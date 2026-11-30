@@ -3,6 +3,7 @@ package a11y
 import (
 	"context"
 	"fmt"
+	"io"
 	"strings"
 
 	"tether/internal/tray"
@@ -82,8 +83,32 @@ func isInterestingNode(role, name string, w, h int32) bool {
 	return strings.TrimSpace(name) != "" && role != "panel" && role != "filler" && role != "section"
 }
 
+// closeOnCancel closes c if ctx is cancelled before the returned stop function is called.
+func closeOnCancel(ctx context.Context, c io.Closer) func() {
+	if ctx.Done() == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+	}
+}
+
 // QueryTree connects to the session AT-SPI2 bus and returns visible UI elements with screen coordinates.
 func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if opts.MaxDepth <= 0 {
 		opts.MaxDepth = 12
 	}
@@ -96,9 +121,14 @@ func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
 		return nil, fmt.Errorf("a11y: session dbus: %w", err)
 	}
 	defer sess.Close()
+	stopSessWatch := closeOnCancel(ctx, sess)
+	defer stopSessWatch()
 
 	addrMsg, err := sess.Call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "")
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("a11y: GetAddress: %w", err)
 	}
 	var a11yAddr string
@@ -111,12 +141,20 @@ func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
 
 	bus, err := tray.DialAddress(a11yAddr)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("a11y: dial AT-SPI2 bus: %w", err)
 	}
 	defer bus.Close()
+	stopBusWatch := closeOnCancel(ctx, bus)
+	defer stopBusWatch()
 
 	rootChildren, err := getChildren(bus, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("a11y: root GetChildren: %w", err)
 	}
 
@@ -136,6 +174,9 @@ func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
 			continue
 		}
 		walkNode(ctx, bus, appName, appRef, 0, opts, visited, &out)
+	}
+	if err := ctx.Err(); err != nil {
+		return out, err
 	}
 	return out, nil
 }

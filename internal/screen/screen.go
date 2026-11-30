@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
@@ -72,7 +73,7 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, fmt.Errorf("screen: decode grim png: %w", err)
 	}
 
-	if opts.Scale > 0 && opts.Scale != 1.0 {
+	if opts.Scale > 0 && opts.Scale != 1.0 && !math.IsInf(opts.Scale, 1) {
 		img = scaleImage(img, opts.Scale)
 	}
 
@@ -120,7 +121,7 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 
 func runGrim(ctx context.Context, region string) ([]byte, error) {
 	grimPath := "/usr/bin/grim"
-	if _, err := os.Stat(grimPath); err != nil {
+	if info, err := os.Stat(grimPath); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
 		p, lErr := exec.LookPath("grim")
 		if lErr != nil {
 			return nil, errors.New("screen: grim not found")

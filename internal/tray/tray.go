@@ -100,7 +100,7 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 	defer webUI.Close()
 
 	cfg := mgr.Config()
-	sni = NewTray(State{
+	newSNI := NewTray(State{
 		Paused:      cfg.Paused,
 		ReadOnly:    cfg.ReadOnly,
 		AllowExec:   cfg.AllowExec,
@@ -146,6 +146,9 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 			cancel()
 		},
 	})
+	mu.Lock()
+	sni = newSNI
+	mu.Unlock()
 
 	if !opts.SkipDBus {
 		if err := sni.Start(); err != nil {
@@ -239,6 +242,7 @@ type ControlServer struct {
 	onReload func()
 
 	uinputMu  sync.Mutex
+	closed    bool
 	uinputDev *uinput.Device
 }
 
@@ -271,6 +275,7 @@ func (cs *ControlServer) Close() error {
 	_ = os.Remove(cs.path)
 
 	cs.uinputMu.Lock()
+	cs.closed = true
 	if cs.uinputDev != nil {
 		_ = cs.uinputDev.Close()
 		cs.uinputDev = nil
@@ -396,6 +401,15 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 
 	cs.uinputMu.Lock()
 	defer cs.uinputMu.Unlock()
+
+	if cs.closed {
+		return ControlResponse{OK: false, Error: "control server closed"}
+	}
+
+	if cs.uinputDev != nil && cs.uinputDev.DryRun != req.DryRun {
+		_ = cs.uinputDev.Close()
+		cs.uinputDev = nil
+	}
 
 	if cs.uinputDev == nil {
 		d, err := uinput.OpenVirtualDevice("tether-tray", req.DryRun)
@@ -539,7 +553,9 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 				return err
 			}
 			return dev.ExecuteSequenceWithGuard(req.Steps, func(_ int, _ uinput.SequenceStep) error {
-				return hc.CheckActiveWindowMatches(context.Background(), req.ExpectWindow)
+				gctx, gcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer gcancel()
+				return hc.CheckActiveWindowMatches(gctx, req.ExpectWindow)
 			})
 		}
 		return dev.ExecuteSequence(req.Steps)
@@ -560,8 +576,14 @@ func inputForwardTimeout(req InputRequest) time.Duration {
 			est += time.Second
 		}
 	}
+	perCharMs := 200
+	if req.DelayMs != nil && *req.DelayMs > 0 {
+		if budget := *req.DelayMs*3 + 100; budget > perCharMs {
+			perCharMs = budget
+		}
+	}
 	if chars > 0 {
-		est += time.Duration(chars) * 200 * time.Millisecond
+		est += time.Duration(chars) * time.Duration(perCharMs) * time.Millisecond
 	}
 	if est < 60*time.Second {
 		est = 60 * time.Second

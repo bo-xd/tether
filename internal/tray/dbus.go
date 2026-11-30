@@ -657,8 +657,19 @@ func ReadMessage(r io.Reader) (*DBusMessage, error) {
 	serial := order.Uint32(fixed[8:12])
 	fieldsLen := order.Uint32(fixed[12:16])
 
+	const (
+		maxDBusHeaderLen = 64 * 1024 * 1024
+		maxDBusBodyLen   = 128 * 1024 * 1024
+	)
+	if fieldsLen > maxDBusHeaderLen {
+		return nil, fmt.Errorf("dbus header fields too large: %d", fieldsLen)
+	}
+	if bodyLen > maxDBusBodyLen {
+		return nil, fmt.Errorf("dbus body too large: %d", bodyLen)
+	}
+
 	// Header fields start at offset 16; header ends padded to 8-byte boundary.
-	paddedFieldsLen := (fieldsLen + 7) &^ 7
+	paddedFieldsLen := (uint64(fieldsLen) + 7) &^ 7
 	restHeader := make([]byte, paddedFieldsLen)
 	if _, err := io.ReadFull(r, restHeader); err != nil {
 		return nil, err
@@ -671,15 +682,9 @@ func ReadMessage(r io.Reader) (*DBusMessage, error) {
 		}
 	}
 
-	// Reconstruct the header fields array (4-byte len + fields) at an 8-byte aligned start.
-	fieldsBuf := make([]byte, 4+fieldsLen)
-	order.PutUint32(fieldsBuf[0:4], fieldsLen)
-	copy(fieldsBuf[4:], restHeader[:fieldsLen])
-
-	// Wait: in wire format, the array length is at offset 12 (4-byte aligned),
-	// and the first element (struct (yv)) is at offset 16 (8-byte aligned!).
-	// If we parse from offset 12 in a buffer of [4 zero bytes? No, offset 4 in fieldsBuf is 4, not 8!].
-	// So prepend 4 padding bytes or pass baseOffset=12 via a 12-byte prefix.
+	// In wire format, the array length is at offset 12 (4-byte aligned),
+	// and the first element (struct (yv)) is at offset 16 (8-byte aligned).
+	// Prepend 12 bytes so the wireReader sees the same alignment offsets.
 	alignedFields := make([]byte, 12+4+fieldsLen)
 	order.PutUint32(alignedFields[12:16], fieldsLen)
 	copy(alignedFields[16:], restHeader[:fieldsLen])
@@ -1016,6 +1021,9 @@ func (w *wireWriter) writeValue(sig string, val any) error {
 		return w.writeValue(vr.Sig, vr.Value)
 	case 'a':
 		elemSig := sig[1:]
+		if elemSig == "" {
+			return fmt.Errorf("incomplete array signature %q", sig)
+		}
 		w.align(4)
 		lenPos := len(w.buf)
 		w.writeUint32(0) // placeholder
@@ -1054,6 +1062,9 @@ func (w *wireWriter) writeValue(sig string, val any) error {
 		}
 		binary.LittleEndian.PutUint32(w.buf[lenPos:lenPos+4], uint32(len(w.buf)-dataStart))
 	case '(':
+		if len(sig) < 2 || sig[len(sig)-1] != ')' {
+			return fmt.Errorf("invalid struct signature %q", sig)
+		}
 		w.align(8)
 		inner := sig[1 : len(sig)-1]
 		fieldSigs, err := splitSignature(inner)
@@ -1155,7 +1166,7 @@ func (r *wireReader) readString() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if r.pos+int(n)+1 > len(r.buf) {
+	if int64(n)+1 > int64(len(r.buf)-r.pos) {
 		return "", io.ErrUnexpectedEOF
 	}
 	s := string(r.buf[r.pos : r.pos+int(n)])
@@ -1193,75 +1204,114 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 
 	switch sig[0] {
 	case 'y':
+		if !isUintKind(dst.Kind()) {
+			return fmt.Errorf("expected uint for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readByte()
 		if err != nil {
 			return err
 		}
 		dst.SetUint(uint64(v))
 	case 'b':
+		if dst.Kind() != reflect.Bool {
+			return fmt.Errorf("expected bool for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint32()
 		if err != nil {
 			return err
 		}
 		dst.SetBool(v != 0)
 	case 'n':
+		if !isIntKind(dst.Kind()) {
+			return fmt.Errorf("expected int for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint16()
 		if err != nil {
 			return err
 		}
 		dst.SetInt(int64(int16(v)))
 	case 'q':
+		if !isUintKind(dst.Kind()) {
+			return fmt.Errorf("expected uint for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint16()
 		if err != nil {
 			return err
 		}
 		dst.SetUint(uint64(v))
 	case 'i':
+		if !isIntKind(dst.Kind()) {
+			return fmt.Errorf("expected int for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint32()
 		if err != nil {
 			return err
 		}
 		dst.SetInt(int64(int32(v)))
 	case 'u', 'h':
+		if !isUintKind(dst.Kind()) {
+			return fmt.Errorf("expected uint for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint32()
 		if err != nil {
 			return err
 		}
 		dst.SetUint(uint64(v))
 	case 'x':
+		if !isIntKind(dst.Kind()) {
+			return fmt.Errorf("expected int for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint64()
 		if err != nil {
 			return err
 		}
 		dst.SetInt(int64(v))
 	case 't':
+		if !isUintKind(dst.Kind()) {
+			return fmt.Errorf("expected uint for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint64()
 		if err != nil {
 			return err
 		}
 		dst.SetUint(v)
 	case 'd':
+		if !isFloatKind(dst.Kind()) {
+			return fmt.Errorf("expected float for %s, got %s", sig, dst.Type())
+		}
 		v, err := r.readUint64()
 		if err != nil {
 			return err
 		}
 		dst.SetFloat(float64FromUint64(v))
 	case 's', 'o':
+		if dst.Kind() != reflect.String {
+			return fmt.Errorf("expected string for %s, got %s", sig, dst.Type())
+		}
 		s, err := r.readString()
 		if err != nil {
 			return err
 		}
 		dst.SetString(s)
 	case 'g':
+		if dst.Kind() != reflect.String {
+			return fmt.Errorf("expected string for %s, got %s", sig, dst.Type())
+		}
 		s, err := r.readSignature()
 		if err != nil {
 			return err
 		}
 		dst.SetString(s)
 	case 'v':
+		if dst.Type() != reflect.TypeOf(Variant{}) {
+			return fmt.Errorf("expected Variant for %s, got %s", sig, dst.Type())
+		}
 		vsig, err := r.readSignature()
 		if err != nil {
 			return err
+		}
+		if end, err := nextCompleteType(vsig, 0); err != nil || end != len(vsig) {
+			return fmt.Errorf("invalid variant signature %q", vsig)
 		}
 		val, err := r.readAny(vsig)
 		if err != nil {
@@ -1270,6 +1320,9 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 		dst.Set(reflect.ValueOf(Variant{Sig: vsig, Value: val}))
 	case 'a':
 		elemSig := sig[1:]
+		if elemSig == "" {
+			return fmt.Errorf("incomplete array signature %q", sig)
+		}
 		byteLen, err := r.readUint32()
 		if err != nil {
 			return err
@@ -1277,12 +1330,15 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 		if err := r.align(typeAlignment(elemSig)); err != nil {
 			return err
 		}
-		endPos := r.pos + int(byteLen)
-		if endPos > len(r.buf) {
+		if int64(byteLen) > int64(len(r.buf)-r.pos) {
 			return io.ErrUnexpectedEOF
 		}
+		endPos := r.pos + int(byteLen)
 
 		if elemSig[0] == '{' {
+			if len(elemSig) < 4 || elemSig[len(elemSig)-1] != '}' {
+				return fmt.Errorf("invalid dict sig %q", sig)
+			}
 			if dst.Kind() != reflect.Map {
 				return fmt.Errorf("expected map for %s, got %s", sig, dst.Type())
 			}
@@ -1326,6 +1382,9 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 			dst.Set(slice)
 		}
 	case '(':
+		if len(sig) < 2 || sig[len(sig)-1] != ')' {
+			return fmt.Errorf("invalid struct signature %q", sig)
+		}
 		if err := r.align(8); err != nil {
 			return err
 		}
@@ -1353,6 +1412,9 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 }
 
 func (r *wireReader) readAny(sig string) (any, error) {
+	if sig == "" {
+		return nil, errors.New("empty type signature")
+	}
 	switch sig[0] {
 	case 'y':
 		return r.readByte()
@@ -1390,7 +1452,13 @@ func (r *wireReader) readAny(sig string) (any, error) {
 		err := r.readValue("v", reflect.ValueOf(&vr).Elem())
 		return vr, err
 	case 'a':
-		if len(sig) > 1 && sig[1] == '{' {
+		if len(sig) < 2 {
+			return nil, fmt.Errorf("incomplete array signature %q", sig)
+		}
+		if sig[1] == '{' {
+			if len(sig) < 5 || sig[len(sig)-1] != '}' {
+				return nil, fmt.Errorf("invalid dict sig %q", sig)
+			}
 			inner := sig[2 : len(sig)-1]
 			kvSigs, err := splitSignature(inner)
 			if err != nil || len(kvSigs) != 2 {
@@ -1436,10 +1504,10 @@ func (r *wireReader) readAny(sig string) (any, error) {
 		if err := r.align(typeAlignment(elemSig)); err != nil {
 			return nil, err
 		}
-		endPos := r.pos + int(byteLen)
-		if endPos > len(r.buf) {
+		if int64(byteLen) > int64(len(r.buf)-r.pos) {
 			return nil, io.ErrUnexpectedEOF
 		}
+		endPos := r.pos + int(byteLen)
 		var out []any
 		for r.pos < endPos {
 			v, err := r.readAny(elemSig)
@@ -1450,6 +1518,9 @@ func (r *wireReader) readAny(sig string) (any, error) {
 		}
 		return out, nil
 	case '(':
+		if len(sig) < 2 || sig[len(sig)-1] != ')' {
+			return nil, fmt.Errorf("invalid struct signature %q", sig)
+		}
 		if err := r.align(8); err != nil {
 			return nil, err
 		}
@@ -1470,6 +1541,28 @@ func (r *wireReader) readAny(sig string) (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported dbus type %q", sig)
 	}
+}
+
+func isIntKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUintKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isFloatKind(k reflect.Kind) bool {
+	return k == reflect.Float32 || k == reflect.Float64
 }
 
 func exportedFields(v reflect.Value) []reflect.Value {

@@ -239,3 +239,38 @@ func TestSNIPropertiesAndStateUpdates(t *testing.T) {
 		t.Fatalf("expected Paused mode label, got %v", modeProps["label"].Value)
 	}
 }
+
+func TestWireMalformedSignaturesAndTypeMismatchNoPanic(t *testing.T) {
+	// 1. Type mismatch in UnmarshalBody must return error instead of reflect panic.
+	body, err := MarshalBody("s", "not-an-int")
+	if err != nil {
+		t.Fatalf("MarshalBody: %v", err)
+	}
+	var dstInt int32
+	if err := UnmarshalBody("s", body, &dstInt); err == nil {
+		t.Fatal("expected error for string->int32 mismatch")
+	}
+
+	// 2. Malformed/empty variant signature on wire must return error without panic.
+	badVariant := []byte{0, 0} // sig len 0, trailing NUL
+	var v Variant
+	if err := UnmarshalBody("v", badVariant, &v); err == nil {
+		t.Fatal("expected error for empty variant signature")
+	}
+
+	truncArrayVariant := []byte{1, 'a', 0} // sig "a"
+	if err := UnmarshalBody("v", truncArrayVariant, &v); err == nil {
+		t.Fatal("expected error for truncated array variant signature")
+	}
+
+	// 3. Oversized fieldsLen in ReadMessage must return error instead of uint32 overflow panic.
+	hdr := []byte{
+		'l', 1, 0, 1, // endian, type, flags, version
+		0, 0, 0, 0, // bodyLen = 0
+		1, 0, 0, 0, // serial = 1
+		0xff, 0xff, 0xff, 0xff, // fieldsLen = 0xffffffff
+	}
+	if _, err := ReadMessage(bytes.NewReader(hdr)); err == nil {
+		t.Fatal("expected error for oversized dbus header fieldsLen")
+	}
+}

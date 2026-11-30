@@ -2,6 +2,7 @@ package hypr
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"path/filepath"
@@ -104,6 +105,8 @@ func TestTranslateDispatcher(t *testing.T) {
 		{"hl.dsp.window.close()", nil, "hl.dsp.window.close()"},
 		{"exec", []string{"kitty", "--single-instance"}, `hl.dsp.exec_cmd("kitty --single-instance")`},
 		{"workspace", []string{"3"}, "hl.dsp.focus({ workspace = 3 })"},
+		{"workspace", []string{"+1"}, `hl.dsp.focus({ workspace = "+1" })`},
+		{"movetoworkspace", []string{"+1"}, `hl.dsp.window.move({ workspace = "+1" })`},
 		{"killactive", nil, "hl.dsp.window.close()"},
 		{"fullscreen", nil, "hl.dsp.window.fullscreen()"},
 		{"togglefloating", nil, "hl.dsp.window.float()"},
@@ -186,5 +189,50 @@ func TestSubscribeEvents(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Name != "workspace" || got[0].Data != "2" || got[1].Name != "activewindow" {
 		t.Fatalf("unexpected events: %+v", got)
+	}
+}
+
+func TestSendContextCancel(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), ".socket.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		close(accepted)
+		<-release
+	}()
+
+	c := &Client{SocketPath: sockPath, Timeout: 5 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-accepted
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err = c.Send(ctx, "j/workspaces")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("Send took too long to abort on cancel: %v", time.Since(start))
+	}
+}
+
+func TestSubscribeEventsNilHandler(t *testing.T) {
+	c := &Client{EventSocketPath: "/tmp/nonexistent.sock"}
+	if err := c.SubscribeEvents(context.Background(), nil); err == nil {
+		t.Fatal("expected error for nil handler")
 	}
 }

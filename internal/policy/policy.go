@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -395,6 +396,9 @@ func (m *Manager) CheckCDP(action, targetURL string, isMutation bool) error {
 				return m.deny("cdp", action+" "+targetURL, fmt.Sprintf("URL matches deny pattern %q", pat))
 			}
 		}
+		if len(cfg.CDPAllowDomains) > 0 && !matchAllowedDomain(targetURL, cfg.CDPAllowDomains) {
+			return m.deny("cdp", action+" "+targetURL, "URL domain is not in cdp_allow_domains")
+		}
 	}
 	m.RecordAudit("cdp", action, true, "")
 	return nil
@@ -516,4 +520,31 @@ func matchPattern(s, pat string) bool {
 		return false
 	}
 	return strings.Contains(s, pat)
+}
+
+func matchAllowedDomain(rawURL string, allowDomains []string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	for _, dom := range allowDomains {
+		ld := strings.ToLower(strings.TrimSpace(dom))
+		if ld == "" {
+			continue
+		}
+		if strings.ContainsAny(ld, "*?") {
+			if matchPattern(host, ld) {
+				return true
+			}
+			continue
+		}
+		if host == ld || strings.HasSuffix(host, "."+ld) {
+			return true
+		}
+	}
+	return false
 }

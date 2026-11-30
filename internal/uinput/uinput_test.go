@@ -254,3 +254,19 @@ func TestTypeTextNonASCIIFallback(t *testing.T) {
 		t.Fatalf("expected 2 ctrl+v combos for 2 non-ASCII runes, got ctrl=%d v=%d", ctrlPresses, vPresses)
 	}
 }
+
+func TestClosedDeviceReturnsErrorInsteadOfPanic(t *testing.T) {
+	dev := &Device{} // non-DryRun with nil file
+	if err := dev.Close(); err != nil {
+		t.Fatalf("Close on nil-file device: %v", err)
+	}
+	if err := dev.MoveRel(5, 5); err == nil {
+		t.Fatal("expected error from MoveRel on closed device")
+	}
+	if err := dev.Click("left"); err == nil {
+		t.Fatal("expected error from Click on closed device")
+	}
+	if err := dev.TypeText("a"); err == nil {
+		t.Fatal("expected error from TypeText on closed device")
+	}
+}

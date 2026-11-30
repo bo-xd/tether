@@ -1,8 +1,12 @@
 package a11y
 
 import (
+	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -47,5 +51,51 @@ func TestTruncateRunesUTF8Safe(t *testing.T) {
 	}
 	if len([]rune(got)) != 80 {
 		t.Fatalf("expected 80 runes, got %d", len([]rune(got)))
+	}
+}
+
+type mockCloser struct {
+	closed atomic.Bool
+	ch     chan struct{}
+}
+
+func (m *mockCloser) Close() error {
+	if m.closed.CompareAndSwap(false, true) && m.ch != nil {
+		close(m.ch)
+	}
+	return nil
+}
+
+func TestQueryTreeCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := QueryTree(ctx, Options{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestCloseOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	mc := &mockCloser{ch: make(chan struct{})}
+	stop := closeOnCancel(ctx, mc)
+	cancel()
+
+	select {
+	case <-mc.ch:
+	case <-time.After(time.Second):
+		t.Fatal("expected closer to be closed on ctx cancellation")
+	}
+	stop()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	mc2 := &mockCloser{}
+	stop2 := closeOnCancel(ctx2, mc2)
+	stop2()
+	cancel2()
+	time.Sleep(10 * time.Millisecond)
+	if mc2.closed.Load() {
+		t.Fatal("expected closer not to be closed after stop()")
 	}
 }
