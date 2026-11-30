@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,13 +56,15 @@ type toolCallParams struct {
 }
 
 type toolResult struct {
-	Content []textContent `json:"content"`
+	Content []contentItem `json:"content"`
 	IsError bool          `json:"isError,omitempty"`
 }
 
-type textContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type contentItem struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 // Server is a zero-dependency JSON-RPC 2.0 stdio MCP server with policy enforcement.
@@ -602,7 +605,11 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			return errTool(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
-		return okTool(b64)
+		mime := "image/jpeg"
+		if args.Format == "png" || args.Format == "webp" {
+			mime = "image/" + args.Format
+		}
+		return imageTool("", b64, mime)
 	default:
 		return errTool(fmt.Errorf("unknown cdp tool: %s", name))
 	}
@@ -689,7 +696,18 @@ func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage)
 		return errTool(err)
 	}
 	s.pushTrayAudit("screen", "capture", true, "")
-	return jsonTool(res)
+	meta, _ := json.Marshal(map[string]any{
+		"format":      res.Format,
+		"width":       res.Width,
+		"height":      res.Height,
+		"bytes":       res.Bytes,
+		"output_path": opts.OutputPath,
+	})
+	b64 := res.Base64
+	if b64 == "" && len(res.Data) > 0 {
+		b64 = base64.StdEncoding.EncodeToString(res.Data)
+	}
+	return imageTool(string(meta), b64, "image/"+res.Format)
 }
 
 func (s *Server) callClipboard(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
@@ -767,12 +785,23 @@ func (s *Server) pushTrayAudit(tool, action string, allowed bool, reason string)
 }
 
 func okTool(text string) toolResult {
-	return toolResult{Content: []textContent{{Type: "text", Text: text}}}
+	return toolResult{Content: []contentItem{{Type: "text", Text: text}}}
+}
+
+func imageTool(metaText, data, mime string) toolResult {
+	var items []contentItem
+	if metaText != "" {
+		items = append(items, contentItem{Type: "text", Text: metaText})
+	}
+	if data != "" {
+		items = append(items, contentItem{Type: "image", Data: data, MimeType: mime})
+	}
+	return toolResult{Content: items}
 }
 
 func errTool(err error) toolResult {
 	return toolResult{
-		Content: []textContent{{Type: "text", Text: err.Error()}},
+		Content: []contentItem{{Type: "text", Text: err.Error()}},
 		IsError: true,
 	}
 }

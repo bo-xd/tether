@@ -84,3 +84,16 @@ func TestMCPPausedPolicy(t *testing.T) {
 		t.Fatalf("expected paused denial, got %s", out.String())
 	}
 }
+
+func TestImageToolResult(t *testing.T) {
+	res := imageTool(`{"width":100}`, "AQID", "image/jpeg")
+	if len(res.Content) != 2 {
+		t.Fatalf("expected 2 content items, got %d", len(res.Content))
+	}
+	if res.Content[0].Type != "text" || res.Content[1].Type != "image" {
+		t.Fatalf("unexpected content types: %+v", res.Content)
+	}
+	if res.Content[1].Data != "AQID" || res.Content[1].MimeType != "image/jpeg" {
+		t.Fatalf("unexpected image item: %+v", res.Content[1])
+	}
+}
