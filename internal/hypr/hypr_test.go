@@ -1,0 +1,119 @@
+package hypr
+
+import (
+	"context"
+	"io"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func startMockHyprSocket(t *testing.T, handler func(cmd string) string) string {
+	t.Helper()
+	sockPath := filepath.Join(t.TempDir(), ".socket.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				n, err := c.Read(buf)
+				if err != nil && err != io.EOF {
+					return
+				}
+				resp := handler(strings.TrimSpace(string(buf[:n])))
+				_, _ = io.WriteString(c, resp)
+			}(conn)
+		}
+	}()
+	return sockPath
+}
+
+func TestQueryAndDispatch(t *testing.T) {
+	sock := startMockHyprSocket(t, func(cmd string) string {
+		switch cmd {
+		case "j/workspaces":
+			return `[{"id":1,"name":"1"}]`
+		case "j/clients":
+			return `[{"address":"0x1","class":"kitty"}]`
+		case "j/activewindow":
+			return `{"address":"0x1","title":"shell"}`
+		case "j/monitors":
+			return `[{"id":0,"name":"eDP-1"}]`
+		case "dispatch workspace 2":
+			return "ok"
+		default:
+			return "unknown request"
+		}
+	})
+
+	c := &Client{SocketPath: sock, Timeout: time.Second}
+	ctx := context.Background()
+
+	if ws, err := c.Workspaces(ctx); err != nil || !strings.Contains(string(ws), `"name":"1"`) {
+		t.Fatalf("Workspaces failed: %v, %s", err, ws)
+	}
+	if cl, err := c.Clients(ctx); err != nil || !strings.Contains(string(cl), `"kitty"`) {
+		t.Fatalf("Clients failed: %v, %s", err, cl)
+	}
+	if aw, err := c.ActiveWindow(ctx); err != nil || !strings.Contains(string(aw), `"shell"`) {
+		t.Fatalf("ActiveWindow failed: %v, %s", err, aw)
+	}
+	if mon, err := c.Monitors(ctx); err != nil || !strings.Contains(string(mon), `"eDP-1"`) {
+		t.Fatalf("Monitors failed: %v, %s", err, mon)
+	}
+	if err := c.Dispatch(ctx, "workspace", "2"); err != nil {
+		t.Fatalf("Dispatch failed: %v", err)
+	}
+	if err := c.Dispatch(ctx, "badcmd"); err == nil {
+		t.Fatal("expected error for badcmd")
+	}
+}
+
+func TestSubscribeEvents(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), ".socket2.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "workspace>>2\nactivewindow>>kitty,shell\n")
+	}()
+
+	c := &Client{EventSocketPath: sockPath}
+	var got []Event
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	err = c.SubscribeEvents(ctx, func(ev Event) error {
+		got = append(got, ev)
+		if len(got) == 2 {
+			cancel()
+		}
+		return nil
+	})
+	if err != nil && err != context.Canceled {
+		t.Fatalf("SubscribeEvents error: %v", err)
+	}
+	if len(got) != 2 || got[0].Name != "workspace" || got[0].Data != "2" || got[1].Name != "activewindow" {
+		t.Fatalf("unexpected events: %+v", got)
+	}
+}

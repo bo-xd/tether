@@ -1,0 +1,233 @@
+package cdp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Target represents a Chrome DevTools target from /json/list.
+type Target struct {
+	ID                   string `json:"id"`
+	Title                string `json:"title"`
+	Type                 string `json:"type"`
+	URL                  string `json:"url"`
+	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+}
+
+// VersionInfo fetches /json/version from a Chrome remote debugging endpoint.
+func VersionInfo(ctx context.Context, baseURL string) (json.RawMessage, error) {
+	return httpGetJSON(ctx, strings.TrimRight(baseURL, "/")+"/json/version")
+}
+
+// ListTargets fetches /json/list from a Chrome remote debugging endpoint.
+func ListTargets(ctx context.Context, baseURL string) ([]Target, error) {
+	raw, err := httpGetJSON(ctx, strings.TrimRight(baseURL, "/")+"/json/list")
+	if err != nil {
+		return nil, err
+	}
+	var targets []Target
+	if err := json.Unmarshal(raw, &targets); err != nil {
+		return nil, fmt.Errorf("cdp: decode targets: %w", err)
+	}
+	return targets, nil
+}
+
+func httpGetJSON(ctx context.Context, endpoint string) (json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("cdp: GET %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("cdp: GET %s returned %d", endpoint, resp.StatusCode)
+	}
+	var raw json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("cdp: decode %s: %w", endpoint, err)
+	}
+	return raw, nil
+}
+
+// Conn is a Chrome DevTools Protocol session over a native WebSocket connection.
+type Conn struct {
+	ws      *WSConn
+	nextID  atomic.Int64
+	mu      sync.Mutex
+	pending map[int64]chan rpcResponse
+	closed  chan struct{}
+}
+
+type rpcRequest struct {
+	ID     int64 `json:"id"`
+	Method string `json:"method"`
+	Params any    `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	ID     int64           `json:"id"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// Connect opens a CDP WebSocket session to wsURL.
+func Connect(ctx context.Context, wsURL string) (*Conn, error) {
+	ws, err := DialWS(ctx, wsURL)
+	if err != nil {
+		return nil, err
+	}
+	c := &Conn{
+		ws:      ws,
+		pending: make(map[int64]chan rpcResponse),
+		closed:  make(chan struct{}),
+	}
+	go c.readLoop()
+	return c, nil
+}
+
+func (c *Conn) readLoop() {
+	defer close(c.closed)
+	for {
+		msg, err := c.ws.ReadMessage()
+		if err != nil {
+			c.mu.Lock()
+			for id, ch := range c.pending {
+				close(ch)
+				delete(c.pending, id)
+			}
+			c.mu.Unlock()
+			return
+		}
+		var resp rpcResponse
+		if err := json.Unmarshal(msg, &resp); err != nil || resp.ID == 0 {
+			// Ignore unsolicited events when not subscribed.
+			continue
+		}
+		c.mu.Lock()
+		ch, ok := c.pending[resp.ID]
+		if ok {
+			delete(c.pending, resp.ID)
+		}
+		c.mu.Unlock()
+		if ok {
+			ch <- resp
+		}
+	}
+}
+
+// Call invokes a CDP method and waits for its response.
+func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	id := c.nextID.Add(1)
+	ch := make(chan rpcResponse, 1)
+
+	c.mu.Lock()
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	payload, err := json.Marshal(rpcRequest{
+		ID:     id,
+		Method: method,
+		Params: params,
+	})
+	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	if err := c.ws.WriteText(payload); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	select {
+	case <-ctx.Done():
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return nil, ctx.Err()
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, fmt.Errorf("cdp: connection closed waiting for %s", method)
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("cdp: %s error (%d): %s", method, resp.Error.Code, resp.Error.Message)
+		}
+		return resp.Result, nil
+	}
+}
+
+// Navigate navigates the target to url via Page.navigate.
+func (c *Conn) Navigate(ctx context.Context, url string) (json.RawMessage, error) {
+	return c.Call(ctx, "Page.navigate", map[string]any{"url": url})
+}
+
+// Evaluate evaluates a JS expression via Runtime.evaluate.
+func (c *Conn) Evaluate(ctx context.Context, expr string) (json.RawMessage, error) {
+	return c.Call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"returnByValue": true,
+	})
+}
+
+// Screenshot captures a PNG screenshot via Page.captureScreenshot (returns base64 data).
+func (c *Conn) Screenshot(ctx context.Context) (string, error) {
+	raw, err := c.Call(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	return out.Data, nil
+}
+
+// DispatchMouse sends Input.dispatchMouseEvent.
+func (c *Conn) DispatchMouse(ctx context.Context, eventType string, x, y float64, button string) error {
+	params := map[string]any{
+		"type": eventType,
+		"x":    x,
+		"y":    y,
+	}
+	if button != "" {
+		params["button"] = button
+		params["clickCount"] = 1
+	}
+	_, err := c.Call(ctx, "Input.dispatchMouseEvent", params)
+	return err
+}
+
+// DispatchKey sends Input.dispatchKeyEvent.
+func (c *Conn) DispatchKey(ctx context.Context, eventType, text string) error {
+	_, err := c.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
+		"type": eventType,
+		"text": text,
+	})
+	return err
+}
+
+// Close closes the CDP WebSocket connection.
+func (c *Conn) Close() error {
+	return c.ws.Close()
+}
