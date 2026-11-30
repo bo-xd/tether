@@ -56,7 +56,7 @@ func TestMCPRoundTripAndPolicy(t *testing.T) {
 	if !strings.Contains(lines[4], `\"dry_run\":true`) || !strings.Contains(lines[4], `\"events\":12`) {
 		t.Fatalf("input_sequence dry_run unexpected: %s", lines[4])
 	}
-	if !strings.Contains(lines[5], `\"dry_run\":true`) || !strings.Contains(lines[5], `\"events\":40`) {
+	if !strings.Contains(lines[5], `\"dry_run\":true`) || !strings.Contains(lines[5], `\"events\":61`) {
 		t.Fatalf("input_click_at dry_run unexpected: %s", lines[5])
 	}
 	if !strings.Contains(lines[6], `"isError":true`) {

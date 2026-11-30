@@ -282,7 +282,7 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			return err
 		}
 		if !d.DryRun {
-			hold := 18 + rand.Intn(11) // 18-28 ms realistic key hold
+			hold := 20 + rand.Intn(23) // 20-42 ms varied key hold
 			time.Sleep(time.Duration(hold) * time.Millisecond)
 		}
 		if err := d.emit(EvKey, km.Code, 0); err != nil {
@@ -297,11 +297,12 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			return err
 		}
 		if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
-			// Natural ±25% jitter plus a slight pause on spaces or repeated letters.
-			jitter := delayMs/4 + 1
-			pause := delayMs - delayMs/8 + rand.Intn(jitter)
-			if r == ' ' || r == prev {
-				pause += 12 + rand.Intn(10)
+			// High-entropy human cadence: varied inter-key intervals plus natural word/shift pauses.
+			minPause := (delayMs * 6) / 10
+			span := delayMs + 1
+			pause := minPause + rand.Intn(span)
+			if r == ' ' || r == '.' || r == ',' || km.Shift || r == prev {
+				pause += 18 + rand.Intn(35)
 			}
 			time.Sleep(time.Duration(pause) * time.Millisecond)
 		}
@@ -372,12 +373,12 @@ func (d *Device) MoveRel(dx, dy int32) error {
 	}
 
 	dist := math.Hypot(float64(dx), float64(dy))
-	steps := int(math.Round(dist / 20.0))
-	if steps < 12 {
-		steps = 12
+	steps := int(math.Round(dist / 12.0))
+	if steps < 18 {
+		steps = 18
 	}
-	if steps > 40 {
-		steps = 40
+	if steps > 65 {
+		steps = 65
 	}
 
 	var prevX, prevY int32
@@ -411,7 +412,7 @@ func (d *Device) MoveRel(dx, dy int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
-			stepMs := 4 + rand.Intn(4) // 4-7 ms
+			stepMs := 8 + rand.Intn(6) // 8-13 ms
 			time.Sleep(time.Duration(stepMs) * time.Millisecond)
 		}
 	}
@@ -448,12 +449,12 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 	dy := endY - startY
 	dist := math.Hypot(dx, dy)
 
-	steps := int(math.Round(dist / 20.0))
-	if steps < 12 {
-		steps = 12
+	steps := int(math.Round(dist / 12.0))
+	if steps < 18 {
+		steps = 18
 	}
-	if steps > 40 {
-		steps = 40
+	if steps > 65 {
+		steps = 65
 	}
 
 	// Subtle perpendicular arc so movement isn't a robotic straight line.
@@ -490,7 +491,7 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
-			stepMs := 5 + rand.Intn(4)
+			stepMs := 8 + rand.Intn(6)
 			time.Sleep(time.Duration(stepMs) * time.Millisecond)
 		}
 	}
@@ -507,7 +508,8 @@ func (d *Device) ClickAt(x, y, screenW, screenH int32, button string) error {
 		return err
 	}
 	if !d.DryRun {
-		time.Sleep(15 * time.Millisecond)
+		settle := 35 + rand.Intn(31) // 35-65 ms aim settle before click
+		time.Sleep(time.Duration(settle) * time.Millisecond)
 	}
 	return d.Click(button)
 }
