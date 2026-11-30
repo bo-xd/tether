@@ -209,6 +209,7 @@ type InputRequest struct {
 	Steps        []uinput.SequenceStep `json:"steps,omitempty"`
 	ActiveWindow bool                  `json:"active_window,omitempty"`
 	ExpectWindow string                `json:"expect_window,omitempty"`
+	Speed        float64               `json:"speed,omitempty"`
 	DryRun       bool                  `json:"dry_run,omitempty"`
 }
 
@@ -499,6 +500,12 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 
 // ExecuteInput runs an InputRequest against an open uinput.Device.
 func ExecuteInput(dev *uinput.Device, req InputRequest) error {
+	prevSpeed := dev.Speed
+	if req.Speed > 0 {
+		dev.Speed = req.Speed
+	}
+	defer func() { dev.Speed = prevSpeed }()
+
 	switch req.Kind {
 	case "type":
 		if req.DelayMs != nil && *req.DelayMs >= 0 {
@@ -527,11 +534,11 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 		return dev.Scroll(req.Delta)
 	case "sequence":
 		if !req.DryRun && req.ExpectWindow != "" {
+			hc, err := hypr.NewClient()
+			if err != nil {
+				return err
+			}
 			return dev.ExecuteSequenceWithGuard(req.Steps, func(_ int, _ uinput.SequenceStep) error {
-				hc, err := hypr.NewClient()
-				if err != nil {
-					return err
-				}
 				return hc.CheckActiveWindowMatches(context.Background(), req.ExpectWindow)
 			})
 		}

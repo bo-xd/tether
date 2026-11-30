@@ -93,6 +93,22 @@ type Device struct {
 	hasCursor     bool
 	cursorX       int32
 	cursorY       int32
+	Speed         float64
+}
+
+func (d *Device) scaledSleep(ms int) {
+	if d.DryRun || ms <= 0 {
+		return
+	}
+	spd := d.Speed
+	if spd <= 0 {
+		spd = 1.0
+	}
+	scaled := int(math.Round(float64(ms) / spd))
+	if scaled < 1 {
+		scaled = 1
+	}
+	time.Sleep(time.Duration(scaled) * time.Millisecond)
 }
 
 // SetCursorPos seeds the device's known starting cursor position in compositor coordinates.
@@ -421,8 +437,7 @@ func (d *Device) MoveRel(dx, dy int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
-			stepMs := 8 + rand.Intn(6) // 8-13 ms
-			time.Sleep(time.Duration(stepMs) * time.Millisecond)
+			d.scaledSleep(8 + rand.Intn(6)) // 8-13 ms
 		}
 	}
 	return nil
@@ -507,8 +522,7 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
-			stepMs := 8 + rand.Intn(6)
-			time.Sleep(time.Duration(stepMs) * time.Millisecond)
+			d.scaledSleep(8 + rand.Intn(6))
 		}
 	}
 
@@ -524,15 +538,14 @@ func (d *Device) ClickAt(x, y, screenW, screenH int32, button string) error {
 		return err
 	}
 	if !d.DryRun {
-		settle := 35 + rand.Intn(31) // 35-65 ms aim settle before click
-		time.Sleep(time.Duration(settle) * time.Millisecond)
+		d.scaledSleep(35 + rand.Intn(31)) // 35-65 ms aim settle before click
 	}
 	if err := d.Click(button); err != nil {
 		return err
 	}
 	if !d.DryRun {
 		// Give the compositor/app time to process focus before subsequent typing.
-		time.Sleep(45 * time.Millisecond)
+		d.scaledSleep(45)
 	}
 	return nil
 }
@@ -601,9 +614,10 @@ type SequenceStep struct {
 	ScreenW      int32  `json:"screen_w,omitempty"`
 	ScreenH      int32  `json:"screen_h,omitempty"`
 	ActiveWindow bool   `json:"active_window,omitempty"`
-	Button       string `json:"button,omitempty"`
-	Delta        int32  `json:"delta,omitempty"`
-	SleepMs      int    `json:"sleep_ms,omitempty"`
+	Button       string  `json:"button,omitempty"`
+	Delta        int32   `json:"delta,omitempty"`
+	SleepMs      int     `json:"sleep_ms,omitempty"`
+	Speed        float64 `json:"speed,omitempty"`
 }
 
 // ExecuteSequence runs a sequence of input actions on a single virtual device.
@@ -621,41 +635,36 @@ func (d *Device) ExecuteSequenceWithGuard(steps []SequenceStep, checkStep func(i
 				return fmt.Errorf("step %d (%s): %w", i, s.Action, err)
 			}
 		}
+		prevSpeed := d.Speed
+		if s.Speed > 0 {
+			d.Speed = s.Speed
+		}
+		var stepErr error
 		switch act {
 		case "type":
-			if err := d.TypeText(s.Text); err != nil {
-				return fmt.Errorf("step %d (type): %w", i, err)
-			}
+			stepErr = d.TypeText(s.Text)
 		case "key":
-			if err := d.KeyCombo(s.Combo); err != nil {
-				return fmt.Errorf("step %d (key): %w", i, err)
-			}
+			stepErr = d.KeyCombo(s.Combo)
 		case "move":
-			if err := d.MoveRel(s.DX, s.DY); err != nil {
-				return fmt.Errorf("step %d (move): %w", i, err)
-			}
+			stepErr = d.MoveRel(s.DX, s.DY)
 		case "move_abs":
-			if err := d.MoveAbs(s.X, s.Y, s.ScreenW, s.ScreenH); err != nil {
-				return fmt.Errorf("step %d (move_abs): %w", i, err)
-			}
+			stepErr = d.MoveAbs(s.X, s.Y, s.ScreenW, s.ScreenH)
 		case "click":
-			if err := d.Click(s.Button); err != nil {
-				return fmt.Errorf("step %d (click): %w", i, err)
-			}
+			stepErr = d.Click(s.Button)
 		case "click_at":
-			if err := d.ClickAt(s.X, s.Y, s.ScreenW, s.ScreenH, s.Button); err != nil {
-				return fmt.Errorf("step %d (click_at): %w", i, err)
-			}
+			stepErr = d.ClickAt(s.X, s.Y, s.ScreenW, s.ScreenH, s.Button)
 		case "scroll":
-			if err := d.Scroll(s.Delta); err != nil {
-				return fmt.Errorf("step %d (scroll): %w", i, err)
-			}
+			stepErr = d.Scroll(s.Delta)
 		case "sleep_ms":
 			if !d.DryRun && s.SleepMs > 0 {
 				time.Sleep(time.Duration(s.SleepMs) * time.Millisecond)
 			}
 		default:
-			return fmt.Errorf("step %d: unknown action %q", i, s.Action)
+			stepErr = fmt.Errorf("unknown action %q", s.Action)
+		}
+		d.Speed = prevSpeed
+		if stepErr != nil {
+			return fmt.Errorf("step %d (%s): %w", i, s.Action, stepErr)
 		}
 	}
 	return nil

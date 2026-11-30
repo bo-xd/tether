@@ -327,11 +327,39 @@ func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) 
 }
 
 func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
-	var base struct {
-		DryRun       bool   `json:"dry_run"`
-		ExpectWindow string `json:"expect_window"`
+	var req tray.InputRequest
+	if len(rawArgs) > 0 {
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errTool(err)
+		}
 	}
-	_ = json.Unmarshal(rawArgs, &base)
+	switch name {
+	case "input_type":
+		req.Kind = "type"
+	case "input_key":
+		req.Kind = "key"
+	case "input_move":
+		req.Kind = "move"
+	case "input_click":
+		req.Kind = "click"
+	case "input_click_at":
+		req.Kind = "click-at"
+	case "input_scroll":
+		req.Kind = "scroll"
+	case "input_sequence":
+		req.Kind = "sequence"
+	default:
+		return errTool(fmt.Errorf("unknown input tool: %s", name))
+	}
+
+	if !req.DryRun && s.TraySocket != "" {
+		if handled, err := tray.ForwardInput(ctx, s.TraySocket, req); handled {
+			if err != nil {
+				return errTool(err)
+			}
+			return okTool("ok")
+		}
+	}
 
 	if s.Policy != nil {
 		if err := s.Policy.CheckUinput(name); err != nil {
@@ -345,7 +373,7 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 	}
 
 	var dev *uinput.Device
-	if base.DryRun {
+	if req.DryRun {
 		var err error
 		dev, err = uinput.OpenVirtualDevice("tether-mcp", true)
 		if err != nil {
@@ -363,137 +391,28 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 			s.uinputDev = d
 		}
 		dev = s.uinputDev
-		if base.ExpectWindow != "" {
-			hc, err := hypr.NewClient()
-			if err != nil {
-				return errTool(err)
-			}
-			if err := hc.CheckActiveWindowMatches(ctx, base.ExpectWindow); err != nil {
-				return errTool(err)
-			}
-		}
 		if hc, err := hypr.NewClient(); err == nil {
+			if req.ExpectWindow != "" {
+				if err := hc.CheckActiveWindowMatches(ctx, req.ExpectWindow); err != nil {
+					return errTool(err)
+				}
+			}
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
 				dev.SetCursorPos(cx, cy)
 			}
+		} else if req.ExpectWindow != "" {
+			return errTool(err)
 		}
 	}
 
-	var err error
-	switch name {
-	case "input_type":
-		var args struct {
-			Text    string `json:"text"`
-			DelayMs *int   `json:"delay_ms"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		if args.DelayMs != nil {
-			err = dev.TypeTextWithDelay(args.Text, *args.DelayMs)
-		} else {
-			err = dev.TypeText(args.Text)
-		}
-	case "input_key":
-		var args struct {
-			Combo string `json:"combo"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		err = dev.KeyCombo(args.Combo)
-	case "input_move":
-		var args struct {
-			DX int32 `json:"dx"`
-			DY int32 `json:"dy"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		err = dev.MoveRel(args.DX, args.DY)
-	case "input_click":
-		var args struct {
-			Button string `json:"button"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		err = dev.Click(args.Button)
-	case "input_click_at":
-		var args struct {
-			X            int32  `json:"x"`
-			Y            int32  `json:"y"`
-			ScreenW      int32  `json:"screen_w"`
-			ScreenH      int32  `json:"screen_h"`
-			ActiveWindow bool   `json:"active_window"`
-			Button       string `json:"button"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		if !base.DryRun && args.ActiveWindow {
-			hc, errHypr := hypr.NewClient()
-			if errHypr != nil {
-				return errTool(fmt.Errorf("resolve active window offset: %w", errHypr))
-			}
-			ox, oy, errOff := hc.ActiveWindowOffset(ctx)
-			if errOff != nil {
-				return errTool(errOff)
-			}
-			args.X += ox
-			args.Y += oy
-		}
-		if args.ScreenW <= 0 || args.ScreenH <= 0 {
-			hc, errHypr := hypr.NewClient()
-			if errHypr != nil {
-				return errTool(fmt.Errorf("auto-resolve screen bounds: %w", errHypr))
-			}
-			bw, bh, errBounds := hc.DesktopBounds(ctx)
-			if errBounds != nil {
-				return errTool(fmt.Errorf("auto-resolve screen bounds: %w", errBounds))
-			}
-			if args.ScreenW <= 0 {
-				args.ScreenW = bw
-			}
-			if args.ScreenH <= 0 {
-				args.ScreenH = bh
-			}
-		}
-		err = dev.ClickAt(args.X, args.Y, args.ScreenW, args.ScreenH, args.Button)
-	case "input_scroll":
-		var args struct {
-			Delta int32 `json:"delta"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		err = dev.Scroll(args.Delta)
-	case "input_sequence":
-		var args struct {
-			Steps        []uinput.SequenceStep `json:"steps"`
-			ActiveWindow bool                  `json:"active_window"`
-		}
-		if err := json.Unmarshal(rawArgs, &args); err != nil {
-			return errTool(err)
-		}
-		seqReq := tray.InputRequest{
-			Kind:         "sequence",
-			Steps:        args.Steps,
-			ActiveWindow: args.ActiveWindow,
-			ExpectWindow: base.ExpectWindow,
-			DryRun:       base.DryRun,
-		}
-		if errOff := tray.ResolveInputOffsets(ctx, &seqReq); errOff != nil {
-			return errTool(errOff)
-		}
-		err = tray.ExecuteInput(dev, seqReq)
+	if err := tray.ResolveInputOffsets(ctx, &req); err != nil {
+		return errTool(err)
 	}
-
-	if err != nil {
+	if err := tray.ExecuteInput(dev, req); err != nil {
 		return errTool(err)
 	}
 	s.pushTrayAudit("uinput", name, true, "")
-	if base.DryRun {
+	if req.DryRun {
 		return jsonTool(map[string]any{"dry_run": true, "events": len(dev.Events)})
 	}
 	return okTool("ok")

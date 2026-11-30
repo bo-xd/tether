@@ -144,27 +144,29 @@ func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref acces
 		return
 	}
 
-	role := getRoleName(bus, ref.Dest, ref.Path)
-	name := getName(bus, ref.Dest, ref.Path)
-	if rect, ok := getExtents(bus, ref.Dest, ref.Path); ok {
-		if depth > 0 && isInterestingNode(role, name, rect.W, rect.H) && matchesFilters(role, name, opts) {
-			trimmed := strings.TrimSpace(name)
-			if len(trimmed) > 80 {
-				trimmed = trimmed[:80]
-			}
-			*out = append(*out, Node{
-				App:  appName,
-				Role: role,
-				Name: trimmed,
-				X:    rect.X,
-				Y:    rect.Y,
-				W:    rect.W,
-				H:    rect.H,
-				CX:   rect.X + rect.W/2,
-				CY:   rect.Y + rect.H/2,
-			})
-			if len(*out) >= opts.MaxItems {
-				return
+	if depth > 0 {
+		role := getRoleName(bus, ref.Dest, ref.Path)
+		name := getName(bus, ref.Dest, ref.Path)
+		if isInterestingNode(role, name, 1, 1) && matchesFilters(role, name, opts) {
+			if rect, ok := getExtents(bus, ref.Dest, ref.Path); ok && rect.W > 0 && rect.H > 0 {
+				trimmed := strings.TrimSpace(name)
+				if len(trimmed) > 80 {
+					trimmed = trimmed[:80]
+				}
+				*out = append(*out, Node{
+					App:  appName,
+					Role: role,
+					Name: trimmed,
+					X:    rect.X,
+					Y:    rect.Y,
+					W:    rect.W,
+					H:    rect.H,
+					CX:   rect.X + rect.W/2,
+					CY:   rect.Y + rect.H/2,
+				})
+				if len(*out) >= opts.MaxItems {
+					return
+				}
 			}
 		}
 	}

@@ -280,6 +280,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
 	delayMs := fs.Int("delay-ms", -1, "inter-key delay in ms for type (-1 uses human-paced default)")
+	speed := fs.Float64("speed", 1.0, "pointer speed multiplier (e.g. 2.0 for faster local UI moves)")
 	expectWindow := fs.String("expect-window", "", "abort unless active window class/title contains this substring")
 	activeWin := fs.Bool("active-window", false, "interpret move-abs/click-at coordinates relative to active window")
 	if err := fs.Parse(args); err != nil {
@@ -291,7 +292,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 		return 2
 	}
 
-	req := tray.InputRequest{Kind: rest[0], ExpectWindow: *expectWindow, ActiveWindow: *activeWin, DryRun: *dryRun}
+	req := tray.InputRequest{Kind: rest[0], ExpectWindow: *expectWindow, ActiveWindow: *activeWin, Speed: *speed, DryRun: *dryRun}
 	switch rest[0] {
 	case "type":
 		if len(rest) < 2 {
