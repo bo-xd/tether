@@ -258,14 +258,14 @@ func (p *sniPropProvider) GetAllProperties(iface string) (map[string]Variant, er
 
 	desc := modeLabel(st) + " — " + actionStatusLabel(st)
 	tt := ToolTip{
-		Title:       "AI Control",
+		Title:       "Tether",
 		Description: desc,
 	}
 
 	return map[string]Variant{
 		"Category":            {"s", "ApplicationStatus"},
-		"Id":                  {"s", "ai-control"},
-		"Title":               {"s", "AI Control"},
+		"Id":                  {"s", "tether"},
+		"Title":               {"s", "Tether"},
 		"Status":              {"s", "Active"},
 		"WindowId":            {"i", int32(0)},
 		"IconName":            {"s", ""},
@@ -501,7 +501,7 @@ func openSettingsFallback(webUIURL string) {
 	if err != nil {
 		return
 	}
-	cfgPath := filepath.Join(home, ".config", "ai-control", "config.json")
+	cfgPath := filepath.Join(home, ".config", "tether", "config.json")
 	if editor := os.Getenv("EDITOR"); editor != "" {
 		_ = exec.Command(editor, cfgPath).Start()
 		return
@@ -578,7 +578,7 @@ func menuItemProps(st State, id int32, propNames []string) (map[string]Variant, 
 		}
 	case menuHeader:
 		all = map[string]Variant{
-			"label":   {"s", "ai-control"},
+			"label":   {"s", "tether"},
 			"enabled": {"b", false},
 			"visible": {"b", true},
 		}
@@ -588,9 +588,9 @@ func menuItemProps(st State, id int32, propNames []string) (map[string]Variant, 
 			"visible": {"b", true},
 		}
 	case menuPauseToggle:
-		label := "Pause AI Control"
+		label := "Pause Tether"
 		if st.Paused {
-			label = "Resume AI Control"
+			label = "Resume Tether"
 		}
 		all = map[string]Variant{
 			"label":   {"s", label},

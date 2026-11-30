@@ -1,4 +1,4 @@
-BINARY := bin/ai-control
+BINARY := bin/tether
 
 .PHONY: all build test vet clean
 
@@ -6,7 +6,7 @@ all: build
 
 build:
 	@mkdir -p bin
-	CGO_ENABLED=0 go build -o $(BINARY) ./cmd/ai-control
+	CGO_ENABLED=0 go build -o $(BINARY) ./cmd/tether
 
 test:
 	CGO_ENABLED=0 go test -v ./...

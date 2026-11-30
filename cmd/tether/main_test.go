@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"ai-control/internal/policy"
+	"tether/internal/policy"
 )
 
 func TestCLIBasicsAndPolicy(t *testing.T) {
@@ -21,7 +21,7 @@ func TestCLIBasicsAndPolicy(t *testing.T) {
 	if code := runCLI(ctx, pm, []string{"version"}, strings.NewReader(""), &out, &errBuf); code != 0 {
 		t.Fatalf("version exit %d: %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "ai-control "+Version) {
+	if !strings.Contains(out.String(), "tether "+Version) {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 

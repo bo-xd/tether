@@ -12,15 +12,15 @@ import (
 	"sync"
 	"time"
 
-	"ai-control/internal/policy"
+	"tether/internal/policy"
 )
 
-// DefaultSocketPath returns $XDG_RUNTIME_DIR/ai-control.sock (or /tmp/ai-control-<uid>.sock).
+// DefaultSocketPath returns $XDG_RUNTIME_DIR/tether.sock (or /tmp/tether-<uid>.sock).
 func DefaultSocketPath() string {
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "ai-control.sock")
+		return filepath.Join(dir, "tether.sock")
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("ai-control-%d.sock", os.Getuid()))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("tether-%d.sock", os.Getuid()))
 }
 
 // Options configures RunWithOptions (mostly for testing).
@@ -190,7 +190,7 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 
 // --- Unix Control Socket Server (newline-delimited JSON RPC) ---
 
-// ControlRequest is a single newline-delimited JSON RPC request on ai-control.sock.
+// ControlRequest is a single newline-delimited JSON RPC request on tether.sock.
 type ControlRequest struct {
 	Op      string `json:"op"` // "get_state", "record_audit", "reload"
 	Tool    string `json:"tool,omitempty"`
@@ -199,7 +199,7 @@ type ControlRequest struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
-// ControlResponse is the JSON RPC reply on ai-control.sock.
+// ControlResponse is the JSON RPC reply on tether.sock.
 type ControlResponse struct {
 	OK     bool           `json:"ok"`
 	Error  string         `json:"error,omitempty"`

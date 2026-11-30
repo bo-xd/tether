@@ -491,7 +491,7 @@ func (c *DBusConn) dispatchMethod(msg *DBusMessage) (string, []any, error) {
 		case "Ping":
 			return "", nil, nil
 		case "GetMachineId":
-			return "s", []any{"ai-control"}, nil
+			return "s", []any{"tether"}, nil
 		}
 	case "org.freedesktop.DBus.Introspectable":
 		if msg.Member == "Introspect" {

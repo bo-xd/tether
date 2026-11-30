@@ -13,14 +13,14 @@ import (
 	"strings"
 	"syscall"
 
-	"ai-control/internal/cdp"
-	"ai-control/internal/hypr"
-	"ai-control/internal/mcp"
-	"ai-control/internal/policy"
-	"ai-control/internal/runner"
-	"ai-control/internal/screen"
-	"ai-control/internal/tray"
-	"ai-control/internal/uinput"
+	"tether/internal/cdp"
+	"tether/internal/hypr"
+	"tether/internal/mcp"
+	"tether/internal/policy"
+	"tether/internal/runner"
+	"tether/internal/screen"
+	"tether/internal/tray"
+	"tether/internal/uinput"
 )
 
 const Version = "0.2.0"
@@ -50,7 +50,7 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 		printUsage(stdout)
 		return 0
 	case "version", "-v", "--version":
-		fmt.Fprintf(stdout, "ai-control %s\n", Version)
+		fmt.Fprintf(stdout, "tether %s\n", Version)
 		return 0
 	case "run":
 		return cmdRun(ctx, pm, args[1:], stdout, stderr)
@@ -83,10 +83,10 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `ai-control - zero-dependency Linux/Hyprland/CDP laptop control CLI
+	fmt.Fprint(w, `tether - zero-dependency Linux/Hyprland/CDP laptop control CLI
 
 Usage:
-  ai-control <command> [options] [args]
+  tether <command> [options] [args]
 
 Commands:
   run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell, --full-output)
@@ -259,7 +259,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdout, st
 		}
 	}
 
-	dev, err := uinput.OpenVirtualDevice("ai-control-cli", *dryRun)
+	dev, err := uinput.OpenVirtualDevice("tether-cli", *dryRun)
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1

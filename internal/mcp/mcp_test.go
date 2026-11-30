@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"ai-control/internal/policy"
+	"tether/internal/policy"
 )
 
 func TestMCPRoundTripAndPolicy(t *testing.T) {

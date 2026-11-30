@@ -1,4 +1,4 @@
-# ai-control
+# tether
 
 Zero-dependency Go stdlib laptop control CLI, stdio MCP server, and native D-Bus system tray for Linux/Hyprland.
 
@@ -11,11 +11,11 @@ Built with `CGO_ENABLED=0` using only the Go standard library and native OS/kern
 - `input` — Virtual keyboard/mouse via `/dev/uinput` (`type`, `key`, `move`, `click`, `scroll`, `--dry-run`).
 - `cdp` — Chrome DevTools Protocol over raw WebSocket (`version`, `targets`, `navigate`, `eval`, `dom-summary`, `screenshot`, `--verbose`).
 - `mcp` — Policy-enforced stdio JSON-RPC 2.0 MCP server exposing `exec`, `hypr_*`, `input_*` (including batched `input_sequence`), and `cdp_*` tools.
-- `tray` — Native D-Bus (`StatusNotifierItem` + `com.canonical.dbusmenu`) system tray, localhost settings WebUI, and `$XDG_RUNTIME_DIR/ai-control.sock` control daemon.
+- `tray` — Native D-Bus (`StatusNotifierItem` + `com.canonical.dbusmenu`) system tray, localhost settings WebUI, and `$XDG_RUNTIME_DIR/tether.sock` control daemon.
 
 ## Policy & Configuration
 
-Runtime permissions and exclusions are stored in `~/.config/ai-control/config.json` (auto-created with safe defaults if missing) and can also be toggled from the `tray` menu or its local WebUI:
+Runtime permissions and exclusions are stored in `~/.config/tether/config.json` (auto-created with safe defaults if missing) and can also be toggled from the `tray` menu or its local WebUI:
 
 - Master pause (`paused`) and `read_only` mode
 - Per-subsystem toggles (`allow_exec`, `allow_hypr`, `allow_uinput`, `allow_cdp`)
@@ -25,7 +25,7 @@ Runtime permissions and exclusions are stored in `~/.config/ai-control/config.js
 ## Build & Test
 
 ```sh
-make build   # builds static binary at bin/ai-control
+make build   # builds static binary at bin/tether
 make test    # runs CGO_ENABLED=0 go test -v ./...
 make vet     # runs CGO_ENABLED=0 go vet ./...
 ```
@@ -40,24 +40,24 @@ go test ./...
 
 ```sh
 # Run a command (compact output by default, --full-output for untruncated)
-./bin/ai-control run -- echo "hello"
-./bin/ai-control run --timeout 10s --full-output --shell "uname -a"
+./bin/tether run -- echo "hello"
+./bin/tether run --timeout 10s --full-output --shell "uname -a"
 
 # Hyprland IPC (compact JSON by default, --verbose for full fields)
-./bin/ai-control hypr monitors
-./bin/ai-control hypr --verbose clients
-./bin/ai-control hypr dispatch exec "true"
+./bin/tether hypr monitors
+./bin/tether hypr --verbose clients
+./bin/tether hypr dispatch exec "true"
 
 # Virtual input (dry-run)
-./bin/ai-control input --dry-run type "hello"
-./bin/ai-control input --dry-run key "ctrl+c"
+./bin/tether input --dry-run type "hello"
+./bin/tether input --dry-run key "ctrl+c"
 
 # Chrome DevTools Protocol (requires Chrome with --remote-debugging-port=9222)
-./bin/ai-control cdp --port 9222 version
-./bin/ai-control cdp --port 9222 targets
-./bin/ai-control cdp --port 9222 dom-summary
+./bin/tether cdp --port 9222 version
+./bin/tether cdp --port 9222 targets
+./bin/tether cdp --port 9222 dom-summary
 
 # Start stdio MCP server or system tray daemon
-./bin/ai-control mcp
-./bin/ai-control tray
+./bin/tether mcp
+./bin/tether tray
 ```

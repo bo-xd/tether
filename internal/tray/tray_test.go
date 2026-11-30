@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"ai-control/internal/policy"
+	"tether/internal/policy"
 )
 
 func TestWebUITokenAuthAndConfigSave(t *testing.T) {
@@ -105,7 +105,7 @@ func TestWebUITokenAuthAndConfigSave(t *testing.T) {
 func TestControlSocketRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
-	sockPath := filepath.Join(dir, "ai-control.sock")
+	sockPath := filepath.Join(dir, "tether.sock")
 
 	mgr, err := policy.LoadOrCreate(cfgPath)
 	if err != nil {

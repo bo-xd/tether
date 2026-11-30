@@ -1,3 +1,3 @@
-module ai-control
+module tether
 
 go 1.27

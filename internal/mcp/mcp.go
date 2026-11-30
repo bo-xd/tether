@@ -13,12 +13,12 @@ import (
 	"strings"
 	"time"
 
-	"ai-control/internal/cdp"
-	"ai-control/internal/hypr"
-	"ai-control/internal/policy"
-	"ai-control/internal/runner"
-	"ai-control/internal/screen"
-	"ai-control/internal/uinput"
+	"tether/internal/cdp"
+	"tether/internal/hypr"
+	"tether/internal/policy"
+	"tether/internal/runner"
+	"tether/internal/screen"
+	"tether/internal/uinput"
 )
 
 type rpcRequest struct {
@@ -68,7 +68,7 @@ type Server struct {
 	TraySocket string
 }
 
-// NewServer creates an MCP server backed by ~/.config/ai-control/config.json.
+// NewServer creates an MCP server backed by ~/.config/tether/config.json.
 func NewServer() (*Server, error) {
 	pm, err := policy.LoadOrCreate("")
 	if err != nil {
@@ -86,7 +86,7 @@ func NewServerWithPolicy(pm *policy.Manager) *Server {
 	return &Server{
 		Policy:     pm,
 		CDPBaseURL: "http://127.0.0.1:9222",
-		TraySocket: filepath.Join(runtimeDir, "ai-control.sock"),
+		TraySocket: filepath.Join(runtimeDir, "tether.sock"),
 	}
 }
 
@@ -135,7 +135,7 @@ func (s *Server) handleRequest(ctx context.Context, req rpcRequest) rpcResponse 
 			Result: map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "ai-control", "version": "0.2.0"},
+				"serverInfo":      map[string]any{"name": "tether", "version": "0.2.0"},
 			},
 		}
 	case "ping":
@@ -321,7 +321,7 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		}
 	}
 
-	dev, err := uinput.OpenVirtualDevice("ai-control-mcp", base.DryRun)
+	dev, err := uinput.OpenVirtualDevice("tether-mcp", base.DryRun)
 	if err != nil {
 		return errTool(err)
 	}
@@ -607,7 +607,7 @@ func (s *Server) policyConfig() policy.Config {
 	return policy.DefaultConfig()
 }
 
-// pushTrayAudit best-effort notifies the tray daemon over $XDG_RUNTIME_DIR/ai-control.sock.
+// pushTrayAudit best-effort notifies the tray daemon over $XDG_RUNTIME_DIR/tether.sock.
 func (s *Server) pushTrayAudit(tool, action string, allowed bool, reason string) {
 	if s.TraySocket == "" {
 		return

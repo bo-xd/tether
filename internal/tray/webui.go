@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"sync"
 
-	"ai-control/internal/policy"
+	"tether/internal/policy"
 )
 
 // WebUI serves a local-only, token-authenticated settings and audit web interface.
@@ -201,7 +201,7 @@ const webUIHTML = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ai-control Settings</title>
+<title>tether Settings</title>
 <style>
   :root {
     --bg: #0f1117; --card: #181b24; --border: #2a2f3d;
@@ -245,7 +245,7 @@ const webUIHTML = `<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div style="display:flex;justify-content:space-between;align-items:center">
-    <h1>ai-control Policy &amp; Audit</h1>
+    <h1>tether Policy &amp; Audit</h1>
     <div class="actions">
       <button class="secondary" onclick="reloadCfg()">Reload Disk</button>
       <button onclick="saveCfg()">Save</button>

@@ -27,7 +27,7 @@ func TestMarshalUnmarshalPrimitivesAndContainers(t *testing.T) {
 	inSig := Signature("a{sv}")
 	inArr := []string{"alpha", "beta", "gamma"}
 	inDict := map[string]Variant{
-		"label":   {"s", "ai-control"},
+		"label":   {"s", "tether"},
 		"enabled": {"b", false},
 		"count":   {"i", int32(7)},
 	}
@@ -76,7 +76,7 @@ func TestMarshalUnmarshalPrimitivesAndContainers(t *testing.T) {
 	if len(outArr) != 3 || outArr[0] != "alpha" || outArr[2] != "gamma" {
 		t.Fatalf("array mismatch: %+v", outArr)
 	}
-	if outDict["label"].Value != "ai-control" || outDict["enabled"].Value != false || outDict["count"].Value != int32(7) {
+	if outDict["label"].Value != "tether" || outDict["enabled"].Value != false || outDict["count"].Value != int32(7) {
 		t.Fatalf("dict mismatch: %+v", outDict)
 	}
 	if outStruct != inStruct {
@@ -181,7 +181,7 @@ func TestDBusMenuLayoutSerialization(t *testing.T) {
 	if len(group) != 3 {
 		t.Fatalf("expected 3 group items, got %d", len(group))
 	}
-	if group[0].Properties["label"].Value != "Pause AI Control" {
+	if group[0].Properties["label"].Value != "Pause Tether" {
 		t.Fatalf("unexpected pause label: %v", group[0].Properties["label"].Value)
 	}
 	if group[1].Properties["label"].Value != "Mode: Full Control" {
@@ -200,7 +200,7 @@ func TestSNIPropertiesAndStateUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetAllProperties: %v", err)
 	}
-	if props["Id"].Value != "ai-control" {
+	if props["Id"].Value != "tether" {
 		t.Fatalf("unexpected Id: %v", props["Id"].Value)
 	}
 	if props["Menu"].Value != menuPath {
@@ -220,7 +220,7 @@ func TestSNIPropertiesAndStateUpdates(t *testing.T) {
 	if err := UnmarshalBody("a{sv}", raw, &decoded); err != nil {
 		t.Fatalf("UnmarshalBody SNI properties: %v", err)
 	}
-	if decoded["Title"].Value != "AI Control" {
+	if decoded["Title"].Value != "Tether" {
 		t.Fatalf("unexpected decoded Title: %v", decoded["Title"].Value)
 	}
 
@@ -231,8 +231,8 @@ func TestSNIPropertiesAndStateUpdates(t *testing.T) {
 		t.Fatalf("expected revision 2 after UpdateState, got %d", rev)
 	}
 	pausedProps, _ := tr.itemProps(menuPauseToggle, []string{"label"})
-	if pausedProps["label"].Value != "Resume AI Control" {
-		t.Fatalf("expected Resume AI Control, got %v", pausedProps["label"].Value)
+	if pausedProps["label"].Value != "Resume Tether" {
+		t.Fatalf("expected Resume Tether, got %v", pausedProps["label"].Value)
 	}
 	modeProps, _ := tr.itemProps(menuModeStatus, []string{"label"})
 	if modeProps["label"].Value != "Paused" {

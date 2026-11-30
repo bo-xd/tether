@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Config holds the persistent security, permission, and output policy for ai-control.
+// Config holds the persistent security, permission, and output policy for tether.
 type Config struct {
 	Paused             bool     `json:"paused"`
 	ReadOnly           bool     `json:"read_only"`
@@ -82,13 +82,13 @@ func DefaultConfig() Config {
 	}
 }
 
-// DefaultConfigPath returns ~/.config/ai-control/config.json.
+// DefaultConfigPath returns ~/.config/tether/config.json.
 func DefaultConfigPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("policy: user home dir: %w", err)
 	}
-	return filepath.Join(home, ".config", "ai-control", "config.json"), nil
+	return filepath.Join(home, ".config", "tether", "config.json"), nil
 }
 
 // AuditEntry records a single policy decision or tool invocation.
@@ -308,7 +308,7 @@ func (m *Manager) RecentAudit(n int) []AuditEntry {
 func (m *Manager) CheckExec(cmdLine, dir string) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("exec", cmdLine, "ai-control is paused")
+		return m.deny("exec", cmdLine, "tether is paused")
 	}
 	if !cfg.AllowExec {
 		return m.deny("exec", cmdLine, "exec is disabled by policy")
@@ -348,7 +348,7 @@ func (m *Manager) CheckExec(cmdLine, dir string) error {
 func (m *Manager) CheckHypr(action string, isMutation bool) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("hypr", action, "ai-control is paused")
+		return m.deny("hypr", action, "tether is paused")
 	}
 	if !cfg.AllowHypr {
 		return m.deny("hypr", action, "hypr is disabled by policy")
@@ -364,7 +364,7 @@ func (m *Manager) CheckHypr(action string, isMutation bool) error {
 func (m *Manager) CheckUinput(action string) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("uinput", action, "ai-control is paused")
+		return m.deny("uinput", action, "tether is paused")
 	}
 	if !cfg.AllowUinput {
 		return m.deny("uinput", action, "uinput is disabled by policy")
@@ -380,7 +380,7 @@ func (m *Manager) CheckUinput(action string) error {
 func (m *Manager) CheckCDP(action, targetURL string, isMutation bool) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("cdp", action, "ai-control is paused")
+		return m.deny("cdp", action, "tether is paused")
 	}
 	if !cfg.AllowCDP {
 		return m.deny("cdp", action, "cdp is disabled by policy")
@@ -405,7 +405,7 @@ func (m *Manager) CheckCDP(action, targetURL string, isMutation bool) error {
 func (m *Manager) CheckScreen(activeClass, activeTitle string) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("screen", "capture", "ai-control is paused")
+		return m.deny("screen", "capture", "tether is paused")
 	}
 	if !cfg.AllowScreen {
 		return m.deny("screen", "capture", "screen capture is disabled by policy")
@@ -421,7 +421,7 @@ func (m *Manager) CheckScreen(activeClass, activeTitle string) error {
 func (m *Manager) CheckClipboard(action string, isWrite bool, activeClass, activeTitle string) error {
 	cfg := m.Config()
 	if cfg.Paused {
-		return m.deny("clipboard", action, "ai-control is paused")
+		return m.deny("clipboard", action, "tether is paused")
 	}
 	if isWrite && cfg.ReadOnly {
 		return m.deny("clipboard", action, "read-only mode blocks clipboard write")

@@ -14,7 +14,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"ai-control/internal/hypr"
+	"tether/internal/hypr"
 )
 
 // Options configures screen capture via grim and Go stdlib image encoding.

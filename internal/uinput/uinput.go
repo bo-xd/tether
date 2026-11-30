@@ -94,7 +94,7 @@ func OpenVirtualDevice(name string, dryRun bool) (*Device, error) {
 		return &Device{DryRun: true}, nil
 	}
 	if name == "" {
-		name = "ai-control-virtual-input"
+		name = "tether-virtual-input"
 	}
 
 	f, err := os.OpenFile("/dev/uinput", os.O_WRONLY|syscall.O_NONBLOCK, 0)

@@ -1,6 +1,6 @@
 # Build artifacts & binaries
 bin/
-/ai-control
+/tether
 *.out
 *.test
 
