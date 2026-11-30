@@ -282,7 +282,8 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			return err
 		}
 		if !d.DryRun {
-			hold := 20 + rand.Intn(23) // 20-42 ms varied key hold
+			// Varied key hold duration (22-62 ms) for natural keystroke entropy.
+			hold := 22 + rand.Intn(21) + rand.Intn(21)
 			time.Sleep(time.Duration(hold) * time.Millisecond)
 		}
 		if err := d.emit(EvKey, km.Code, 0); err != nil {
@@ -297,12 +298,20 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			return err
 		}
 		if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
-			// High-entropy human cadence: varied inter-key intervals plus natural word/shift pauses.
-			minPause := (delayMs * 6) / 10
-			span := delayMs + 1
-			pause := minPause + rand.Intn(span)
+			// Skewed multi-tier human cadence (fast burst / normal / micro-hesitation)
+			// to produce high keystroke timing entropy.
+			roll := rand.Intn(100)
+			var pause int
+			switch {
+			case roll < 50:
+				pause = (delayMs * 5) / 10 + rand.Intn(delayMs/2+1)
+			case roll < 85:
+				pause = delayMs + rand.Intn(delayMs+1)
+			default:
+				pause = delayMs*2 + rand.Intn(delayMs+20)
+			}
 			if r == ' ' || r == '.' || r == ',' || km.Shift || r == prev {
-				pause += 18 + rand.Intn(35)
+				pause += 25 + rand.Intn(55)
 			}
 			time.Sleep(time.Duration(pause) * time.Millisecond)
 		}
@@ -457,8 +466,11 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 		steps = 65
 	}
 
-	// Subtle perpendicular arc so movement isn't a robotic straight line.
-	arcAmp := math.Min(dist*0.04, 18.0)
+	// Natural perpendicular arc (minimum 6px on moves > 15px so short vertical/horizontal moves aren't linear).
+	var arcAmp float64
+	if dist > 15 {
+		arcAmp = math.Min(math.Max(dist*0.07, 6.0), 26.0)
+	}
 	var perpX, perpY float64
 	if dist > 1 {
 		perpX = -dy / dist
@@ -478,6 +490,10 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 			arc := arcAmp * 4.0 * delta * (1.0 - delta)
 			curX = startX + dx*t + perpX*arc
 			curY = startY + dy*t + perpY*arc
+			if !d.DryRun && i > 1 && i < steps-1 {
+				curX += float64(rand.Intn(3) - 1)
+				curY += float64(rand.Intn(3) - 1)
+			}
 		}
 		ax := scaleAbs(int32(math.Round(curX)), screenW)
 		ay := scaleAbs(int32(math.Round(curY)), screenH)
