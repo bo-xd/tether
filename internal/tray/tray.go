@@ -548,6 +548,27 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 	}
 }
 
+func inputForwardTimeout(req InputRequest) time.Duration {
+	est := 30 * time.Second
+	chars := len([]rune(req.Text))
+	for _, s := range req.Steps {
+		chars += len([]rune(s.Text))
+		if s.SleepMs > 0 {
+			est += time.Duration(s.SleepMs) * time.Millisecond
+		}
+		if s.Action == "move_abs" || s.Action == "click_at" || s.Action == "move" {
+			est += time.Second
+		}
+	}
+	if chars > 0 {
+		est += time.Duration(chars) * 200 * time.Millisecond
+	}
+	if est < 60*time.Second {
+		est = 60 * time.Second
+	}
+	return est
+}
+
 // ForwardInput sends an InputRequest over the tray control socket.
 // If the tray socket is not running (dial error), it returns (false, nil) so callers can fall back.
 // If the tray socket is reachable, it returns (true, err) where err reflects the server's response.
@@ -565,7 +586,7 @@ func ForwardInput(ctx context.Context, sockPath string, req InputRequest) (bool,
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(inputForwardTimeout(req)))
 	}
 
 	payload, err := json.Marshal(ControlRequest{

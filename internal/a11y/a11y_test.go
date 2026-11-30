@@ -1,6 +1,10 @@
 package a11y
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+)
 
 func TestIsInterestingNode(t *testing.T) {
 	if isInterestingNode("push button", "", 0, 20) {
@@ -32,5 +36,16 @@ func TestMatchesFilters(t *testing.T) {
 	}
 	if matchesFilters("push button", "Submit", Options{Text: "cancel"}) {
 		t.Fatal("mismatched text should not match")
+	}
+}
+
+func TestTruncateRunesUTF8Safe(t *testing.T) {
+	s := strings.Repeat("a", 79) + "—end"
+	got := truncateRunes(s, 80)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncateRunes produced invalid UTF-8: %q", got)
+	}
+	if len([]rune(got)) != 80 {
+		t.Fatalf("expected 80 runes, got %d", len([]rune(got)))
 	}
 }

@@ -122,6 +122,7 @@ func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
 
 	var out []Node
 	appFilter := strings.ToLower(strings.TrimSpace(opts.App))
+	visited := make(map[string]bool)
 
 	for _, appRef := range rootChildren {
 		if ctx.Err() != nil {
@@ -134,25 +135,35 @@ func QueryTree(ctx context.Context, opts Options) ([]Node, error) {
 		if appFilter != "" && !strings.Contains(strings.ToLower(appName), appFilter) {
 			continue
 		}
-		walkNode(ctx, bus, appName, appRef, 0, opts, &out)
+		walkNode(ctx, bus, appName, appRef, 0, opts, visited, &out)
 	}
 	return out, nil
 }
 
-func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref accessibleRef, depth int, opts Options, out *[]Node) {
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref accessibleRef, depth int, opts Options, visited map[string]bool, out *[]Node) {
 	if ctx.Err() != nil || depth > opts.MaxDepth || len(*out) >= opts.MaxItems {
 		return
 	}
+	visitKey := ref.Dest + ":" + string(ref.Path)
+	if visited[visitKey] {
+		return
+	}
+	visited[visitKey] = true
 
 	if depth > 0 {
 		role := getRoleName(bus, ref.Dest, ref.Path)
 		name := getName(bus, ref.Dest, ref.Path)
 		if isInterestingNode(role, name, 1, 1) && matchesFilters(role, name, opts) {
 			if rect, ok := getExtents(bus, ref.Dest, ref.Path); ok && rect.W > 0 && rect.H > 0 {
-				trimmed := strings.TrimSpace(name)
-				if len(trimmed) > 80 {
-					trimmed = trimmed[:80]
-				}
+				trimmed := truncateRunes(strings.TrimSpace(name), 80)
 				*out = append(*out, Node{
 					App:  appName,
 					Role: role,
@@ -179,7 +190,7 @@ func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref acces
 		if len(*out) >= opts.MaxItems {
 			return
 		}
-		walkNode(ctx, bus, appName, ch, depth+1, opts, out)
+		walkNode(ctx, bus, appName, ch, depth+1, opts, visited, out)
 	}
 }
 
