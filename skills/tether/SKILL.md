@@ -33,15 +33,25 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 | Tray Daemon | — | `tether tray` (D-Bus SNI + local settings WebUI + `$XDG_RUNTIME_DIR/tether.sock`) |
 
 Notes:
-- `hypr_dispatch`: Accepts Hyprland 0.56.2 Lua expressions (`hl.dsp.focus({ workspace = 2 })`) or translates legacy dispatchers (`exec`, `workspace`, `killactive`, `fullscreen`, `togglefloating`, `movetoworkspace`, `cyclenext`).
+- `hypr_dispatch`: Accepts Hyprland 0.56.2 Lua expressions (`hl.dsp.focus({ workspace = 2 })`) or translates legacy dispatchers (`exec`, `workspace`, `focuswindow`, `killactive`, `fullscreen`, `togglefloating`, `movetoworkspace`, `cyclenext`).
+- `input_click_at` / `move-abs`: Omit `screen_w`/`screen_h` (or pass `0`) to auto-resolve the multi-monitor desktop bounding box from `hypr_monitors`. Pointer moves follow a cubic deceleration curve; typing uses human-paced cadence with a `wl-copy` + `ctrl+v` fallback for non-ASCII characters.
+- `cdp_*`: `target_id` is optional and defaults to the first active `page` target (or matches by URL/title substring).
 - `screen_capture` & `cdp_screenshot`: Default to JPEG `quality: 60` to minimize tokens; pass `scale: 0.5` for smaller images.
 - `cdp_dom_summary`: Prefer over `cdp_screenshot` for web pages (returns visible links/buttons/inputs with selectors).
 
 ## Autonomous GUI Loop
 
 1. Inspect state: `hypr_activewindow` / `hypr_clients`, or `screen_capture` (`active_window: true`, `scale: 0.5`).
-2. Act: Use `input_click_at` (`x`, `y`, `screen_w`, `screen_h`) or `input_sequence` (`move_abs`, `click_at`, `type`, `key`, `sleep_ms`).
-3. Verify: Re-check `hypr_activewindow`, `screen_capture`, or `clipboard_get`.
+2. Verify focus before input: Confirm `hypr_activewindow` is the intended window on the expected monitor before sending `input_click_at` or `input_type` so clicks never hit background media or another workspace.
+3. Act: Use `input_click_at` (`x`, `y`, optional `screen_w`, `screen_h`) or `input_sequence` (`move_abs`, `click_at`, `type`, `key`, `sleep_ms`).
+4. Verify: Re-check `hypr_activewindow`, `screen_capture`, or `clipboard_get`.
+
+## Real Browser Workflow (Portable)
+
+- Prefer the user's real, logged-in browser over a fresh isolated profile (`--user-data-dir=/tmp/...`), unless the user asks for an isolated session.
+- Never hardcode browser binary names or launcher keybinds:
+  1. Check `cdp_targets` first; if CDP is active on their running browser, use `cdp_*` directly.
+  2. Otherwise, check `hypr_clients` for an existing browser window and focus it (`hypr_dispatch focuswindow address:<addr>`), or open URLs via the system default handler (`hypr_dispatch exec "xdg-open <url>"`) and drive it with `screen_capture` + `input_*`.
 
 ## Policy & Safety
 
