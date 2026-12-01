@@ -2,19 +2,21 @@ package tray
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // D-Bus message types.
@@ -99,6 +101,7 @@ type PropertyProvider interface {
 // DBusConn is a pure-Go D-Bus session bus client over a Unix domain socket.
 type DBusConn struct {
 	conn       net.Conn
+	reader     *bufio.Reader
 	uniqueName string
 	nextSerial atomic.Uint32
 
@@ -112,9 +115,22 @@ type DBusConn struct {
 	properties map[ObjectPath]map[string]PropertyProvider
 	introspect map[ObjectPath]string
 
-	closedCh chan struct{}
+	signalMu sync.RWMutex
+	onSignal func(*DBusMessage)
+
+	closedCh  chan struct{}
 	closeOnce sync.Once
 }
+
+// machineID is the (fixed) 128-bit hex id returned for Peer.GetMachineId.
+const machineID = "74657468657274657468657274657468"
+
+// callTimeout bounds how long Call waits for a reply (the libdbus default).
+const callTimeout = 25 * time.Second
+
+// maxWireDepth bounds container/variant nesting while decoding untrusted data
+// (the D-Bus spec allows at most 64 levels of nesting).
+const maxWireDepth = 64
 
 // DialSessionBus connects to $DBUS_SESSION_BUS_ADDRESS, authenticates via EXTERNAL,
 // and calls org.freedesktop.DBus.Hello.
@@ -132,18 +148,24 @@ func DialAddress(addr string) (*DBusConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	rawConn, err := net.Dial("unix", netAddr)
+	rawConn, err := net.DialTimeout("unix", netAddr, 5*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("dial dbus unix socket %q: %w", netAddr, err)
 	}
+	return DialConn(rawConn)
+}
 
-	if err := authenticateExternal(rawConn); err != nil {
+// DialConn authenticates via SASL EXTERNAL and completes D-Bus Hello over rawConn.
+func DialConn(rawConn net.Conn) (*DBusConn, error) {
+	reader := bufio.NewReader(rawConn)
+	if err := authenticateExternal(rawConn, reader); err != nil {
 		rawConn.Close()
 		return nil, err
 	}
 
 	c := &DBusConn{
 		conn:       rawConn,
+		reader:     reader,
 		pending:    make(map[uint32]chan *DBusMessage),
 		handlers:   make(map[ObjectPath]MethodHandler),
 		properties: make(map[ObjectPath]map[string]PropertyProvider),
@@ -201,7 +223,9 @@ func unescapeDBusValue(s string) string {
 	return b.String()
 }
 
-func authenticateExternal(conn net.Conn) error {
+func authenticateExternal(conn net.Conn, r *bufio.Reader) error {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	defer conn.SetDeadline(time.Time{})
 	// D-Bus SASL starts with a single NUL byte.
 	if _, err := conn.Write([]byte{0}); err != nil {
 		return fmt.Errorf("write sasl nul: %w", err)
@@ -212,7 +236,6 @@ func authenticateExternal(conn net.Conn) error {
 		return fmt.Errorf("write AUTH EXTERNAL: %w", err)
 	}
 
-	r := bufio.NewReader(conn)
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("read sasl response: %w", err)
@@ -353,6 +376,8 @@ func (c *DBusConn) Call(dest string, path ObjectPath, iface, method, sig string,
 		return nil, err
 	}
 
+	timer := time.NewTimer(callTimeout)
+	defer timer.Stop()
 	select {
 	case reply, ok := <-ch:
 		if !ok || reply == nil {
@@ -364,7 +389,26 @@ func (c *DBusConn) Call(dest string, path ObjectPath, iface, method, sig string,
 		return reply, nil
 	case <-c.closedCh:
 		return nil, errors.New("dbus connection closed")
+	case <-timer.C:
+		c.pendingMu.Lock()
+		delete(c.pending, serial)
+		c.pendingMu.Unlock()
+		return nil, fmt.Errorf("dbus call %s.%s to %s timed out after %s", iface, method, dest, callTimeout)
 	}
+}
+
+// OnSignal registers fn to receive every incoming signal message. fn runs on
+// the connection's read loop, so it must not block or issue D-Bus calls.
+func (c *DBusConn) OnSignal(fn func(*DBusMessage)) {
+	c.signalMu.Lock()
+	c.onSignal = fn
+	c.signalMu.Unlock()
+}
+
+// AddMatch subscribes to messages matching rule via org.freedesktop.DBus.AddMatch.
+func (c *DBusConn) AddMatch(rule string) error {
+	_, err := c.Call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", rule)
+	return err
 }
 
 // EmitSignal broadcasts a D-Bus signal.
@@ -409,8 +453,12 @@ func (c *DBusConn) sendMessage(msg *DBusMessage) error {
 
 func (c *DBusConn) readLoop() {
 	defer c.Close()
+	r := io.Reader(c.conn)
+	if c.reader != nil {
+		r = c.reader
+	}
 	for {
-		msg, err := ReadMessage(c.conn)
+		msg, err := ReadMessage(r)
 		if err != nil {
 			return
 		}
@@ -427,11 +475,33 @@ func (c *DBusConn) readLoop() {
 			}
 		case MsgMethodCall:
 			go c.handleMethodCall(msg)
+		case MsgSignal:
+			c.signalMu.RLock()
+			fn := c.onSignal
+			c.signalMu.RUnlock()
+			if fn != nil {
+				fn(msg)
+			}
 		}
 	}
 }
 
 func (c *DBusConn) handleMethodCall(msg *DBusMessage) {
+	defer func() {
+		// A buggy handler must not take the whole daemon down.
+		if r := recover(); r != nil && msg.Flags&FlagNoReplyExpected == 0 {
+			body, _ := MarshalBody("s", fmt.Sprintf("handler panic: %v", r))
+			_ = c.sendMessage(&DBusMessage{
+				Type:        MsgError,
+				Serial:      c.nextSerial.Add(1),
+				ErrorName:   "org.freedesktop.DBus.Error.Failed",
+				ReplySerial: msg.Serial,
+				Destination: msg.Sender,
+				Signature:   "s",
+				Body:        body,
+			})
+		}
+	}()
 	if msg.Flags&FlagNoReplyExpected != 0 {
 		_, _, _ = c.dispatchMethod(msg)
 		return
@@ -443,6 +513,11 @@ func (c *DBusConn) handleMethodCall(msg *DBusMessage) {
 		var de *DBusError
 		if errors.As(err, &de) {
 			errName = de.Name
+			if len(de.Body) > 0 {
+				if s, ok := de.Body[0].(string); ok {
+					errMsg = s
+				}
+			}
 		}
 		body, _ := MarshalBody("s", errMsg)
 		reply := &DBusMessage{
@@ -491,18 +566,15 @@ func (c *DBusConn) dispatchMethod(msg *DBusMessage) (string, []any, error) {
 		case "Ping":
 			return "", nil, nil
 		case "GetMachineId":
-			return "s", []any{"tether"}, nil
+			return "s", []any{machineID}, nil
+		default:
+			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []any{msg.Member}}
 		}
 	case "org.freedesktop.DBus.Introspectable":
 		if msg.Member == "Introspect" {
-			c.handlerMu.RLock()
-			xml := c.introspect[msg.Path]
-			c.handlerMu.RUnlock()
-			if xml == "" {
-				xml = `<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd"><node/>`
-			}
-			return "s", []any{xml}, nil
+			return "s", []any{c.introspectXML(msg.Path)}, nil
 		}
+		return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []any{msg.Member}}
 	case "org.freedesktop.DBus.Properties":
 		return c.handlePropertiesCall(msg)
 	}
@@ -519,20 +591,110 @@ func (c *DBusConn) dispatchMethod(msg *DBusMessage) (string, []any, error) {
 	return h(msg)
 }
 
-func (c *DBusConn) lookupPropertyProvider(path ObjectPath, iface string) PropertyProvider {
+func (c *DBusConn) introspectXML(path ObjectPath) string {
+	c.handlerMu.RLock()
+	xml := c.introspect[path]
+	var children []string
+	if xml == "" {
+		prefix := string(path)
+		if prefix == "" {
+			prefix = "/"
+		}
+		if prefix != "/" {
+			prefix += "/"
+		}
+		seen := make(map[string]struct{})
+		collect := func(p ObjectPath) {
+			s := string(p)
+			if !strings.HasPrefix(s, prefix) || s == string(path) {
+				return
+			}
+			rest := strings.TrimPrefix(s, prefix)
+			if rest == "" {
+				return
+			}
+			child, _, _ := strings.Cut(rest, "/")
+			if child != "" {
+				if _, ok := seen[child]; !ok {
+					seen[child] = struct{}{}
+					children = append(children, child)
+				}
+			}
+		}
+		for p := range c.handlers {
+			collect(p)
+		}
+		for p := range c.properties {
+			collect(p)
+		}
+		for p := range c.introspect {
+			collect(p)
+		}
+	}
+	c.handlerMu.RUnlock()
+
+	if xml != "" {
+		return xml
+	}
+	sort.Strings(children)
+	var b strings.Builder
+	b.WriteString(`<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd"><node>`)
+	for _, ch := range children {
+		b.WriteString(`<node name="`)
+		b.WriteString(ch)
+		b.WriteString(`"/>`)
+	}
+	b.WriteString(`</node>`)
+	return b.String()
+}
+
+func (c *DBusConn) lookupPropertyProviders(path ObjectPath) (map[string]PropertyProvider, bool) {
 	c.handlerMu.RLock()
 	defer c.handlerMu.RUnlock()
-	return c.properties[path][iface]
+	byIface := c.properties[path]
+	_, hasObj := c.handlers[path]
+	_, hasXML := c.introspect[path]
+	if len(byIface) == 0 {
+		return nil, hasObj || hasXML
+	}
+	cp := make(map[string]PropertyProvider, len(byIface))
+	for k, v := range byIface {
+		cp[k] = v
+	}
+	return cp, true
+}
+
+func sortedProviderIfaces(byIface map[string]PropertyProvider) []string {
+	names := make([]string, 0, len(byIface))
+	for k := range byIface {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error) {
+	byIface, pathExists := c.lookupPropertyProviders(msg.Path)
+	if !pathExists {
+		return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownObject", Body: []any{string(msg.Path)}}
+	}
+
 	switch msg.Member {
 	case "Get":
 		var iface, prop string
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface, &prop); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := c.lookupPropertyProvider(msg.Path, iface)
+		if iface == "" {
+			// Per D-Bus spec, an empty interface name searches registered interfaces on the object.
+			for _, candidate := range sortedProviderIfaces(byIface) {
+				if v, err := byIface[candidate].GetProperty(candidate, prop); err == nil {
+					return "v", []any{v}, nil
+				}
+			}
+			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownProperty", Body: []any{prop}}
+		}
+		p := byIface[iface]
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}
@@ -548,7 +710,21 @@ func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error)
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface, &prop, &val); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := c.lookupPropertyProvider(msg.Path, iface)
+		if iface == "" {
+			var lastErr error
+			for _, candidate := range sortedProviderIfaces(byIface) {
+				err := byIface[candidate].SetProperty(candidate, prop, val)
+				if err == nil {
+					return "", nil, nil
+				}
+				lastErr = err
+			}
+			if lastErr != nil {
+				return "", nil, lastErr
+			}
+			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownProperty", Body: []any{prop}}
+		}
+		p := byIface[iface]
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}
@@ -562,7 +738,20 @@ func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error)
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := c.lookupPropertyProvider(msg.Path, iface)
+		if iface == "" {
+			merged := make(map[string]Variant)
+			for _, candidate := range sortedProviderIfaces(byIface) {
+				props, err := byIface[candidate].GetAllProperties(candidate)
+				if err != nil {
+					return "", nil, err
+				}
+				for k, v := range props {
+					merged[k] = v
+				}
+			}
+			return "a{sv}", []any{merged}, nil
+		}
+		p := byIface[iface]
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}
@@ -825,6 +1014,9 @@ func nextCompleteType(sig string, i int) (int, error) {
 		return nextCompleteType(sig, i+1)
 	case '(':
 		j := i + 1
+		if j < len(sig) && sig[j] == ')' {
+			return 0, fmt.Errorf("empty struct in signature %q", sig)
+		}
 		for j < len(sig) && sig[j] != ')' {
 			var err error
 			j, err = nextCompleteType(sig, j)
@@ -837,12 +1029,18 @@ func nextCompleteType(sig string, i int) (int, error) {
 		}
 		return j + 1, nil
 	case '{':
+		if i == 0 || sig[i-1] != 'a' {
+			return 0, fmt.Errorf("dict entry outside array in signature %q", sig)
+		}
 		j := i + 1
-		j, err := nextCompleteType(sig, j)
+		keyEnd, err := nextCompleteType(sig, j)
 		if err != nil {
 			return 0, err
 		}
-		j, err = nextCompleteType(sig, j)
+		if keyEnd-j != 1 || !strings.Contains("ybnqiuxtdsogh", sig[j:keyEnd]) {
+			return 0, fmt.Errorf("invalid dict key type %q in signature %q", sig[j:keyEnd], sig)
+		}
+		j, err = nextCompleteType(sig, keyEnd)
 		if err != nil {
 			return 0, err
 		}
@@ -985,39 +1183,67 @@ func (w *wireWriter) writeValue(sig string, val any) error {
 		}
 		w.writeUint64(v)
 	case 'd':
-		f, ok := val.(float64)
-		if !ok {
+		switch f := val.(type) {
+		case float64:
+			w.writeUint64(uint64FromFloat64(f))
+		case float32:
+			w.writeUint64(uint64FromFloat64(float64(f)))
+		default:
 			return fmt.Errorf("expected float64, got %T", val)
 		}
-		w.writeUint64(uint64FromFloat64(f))
 	case 's':
 		rv := reflect.ValueOf(val)
 		if rv.Kind() != reflect.String {
 			return fmt.Errorf("expected string, got %T", val)
 		}
-		w.writeString(rv.String())
+		str := rv.String()
+		if strings.IndexByte(str, 0) >= 0 {
+			return errors.New("dbus string cannot contain NUL byte")
+		}
+		w.writeString(str)
 	case 'o':
+		var p string
 		switch s := val.(type) {
 		case ObjectPath:
-			w.writeString(string(s))
+			p = string(s)
 		case string:
-			w.writeString(s)
+			p = s
 		default:
 			return fmt.Errorf("expected ObjectPath, got %T", val)
 		}
+		if !isValidObjectPath(p) {
+			return fmt.Errorf("invalid dbus object path %q", p)
+		}
+		w.writeString(p)
 	case 'g':
+		var gs string
 		switch s := val.(type) {
 		case Signature:
-			w.writeSignature(string(s))
+			gs = string(s)
 		case string:
-			w.writeSignature(s)
+			gs = s
 		default:
 			return fmt.Errorf("expected Signature, got %T", val)
 		}
+		if len(gs) > 255 {
+			return fmt.Errorf("signature too long (%d bytes)", len(gs))
+		}
+		if gs != "" {
+			if _, err := splitSignature(gs); err != nil {
+				return fmt.Errorf("invalid signature %q: %w", gs, err)
+			}
+		}
+		w.writeSignature(gs)
 	case 'v':
 		vr, ok := val.(Variant)
 		if !ok {
 			return fmt.Errorf("expected Variant, got %T", val)
+		}
+		if len(vr.Sig) > 255 {
+			return fmt.Errorf("variant signature too long (%d bytes)", len(vr.Sig))
+		}
+		if end, err := nextCompleteType(vr.Sig, 0); err != nil || end != len(vr.Sig) {
+			return fmt.Errorf("invalid variant signature %q", vr.Sig)
 		}
 		w.writeSignature(vr.Sig)
 		return w.writeValue(vr.Sig, vr.Value)
@@ -1031,6 +1257,14 @@ func (w *wireWriter) writeValue(sig string, val any) error {
 		w.writeUint32(0) // placeholder
 		w.align(typeAlignment(elemSig))
 		dataStart := len(w.buf)
+
+		if elemSig == "y" {
+			if b, ok := val.([]byte); ok {
+				w.buf = append(w.buf, b...)
+				binary.LittleEndian.PutUint32(w.buf[lenPos:lenPos+4], uint32(len(w.buf)-dataStart))
+				return nil
+			}
+		}
 
 		rv := reflect.ValueOf(val)
 		if elemSig[0] == '{' {
@@ -1075,6 +1309,9 @@ func (w *wireWriter) writeValue(sig string, val any) error {
 		}
 		rv := reflect.ValueOf(val)
 		if rv.Kind() == reflect.Ptr {
+			if rv.IsNil() {
+				return fmt.Errorf("nil struct pointer for %s", sig)
+			}
 			rv = rv.Elem()
 		}
 		if rv.Kind() != reflect.Struct {
@@ -1101,6 +1338,17 @@ type wireReader struct {
 	buf   []byte
 	pos   int
 	order binary.ByteOrder
+	depth int
+}
+
+// enter tracks nesting depth so hostile "vvvv..." or "((((" payloads cannot
+// exhaust the stack. Callers must defer r.depth--.
+func (r *wireReader) enter() error {
+	r.depth++
+	if r.depth > maxWireDepth {
+		return errors.New("dbus value nested too deeply")
+	}
+	return nil
 }
 
 func (r *wireReader) align(n int) error {
@@ -1171,7 +1419,13 @@ func (r *wireReader) readString() (string, error) {
 	if int64(n)+1 > int64(len(r.buf)-r.pos) {
 		return "", io.ErrUnexpectedEOF
 	}
+	if r.buf[r.pos+int(n)] != 0 {
+		return "", errors.New("dbus string missing NUL terminator")
+	}
 	s := string(r.buf[r.pos : r.pos+int(n)])
+	if strings.IndexByte(s, 0) >= 0 {
+		return "", errors.New("dbus string contains embedded NUL")
+	}
 	r.pos += int(n) + 1 // skip trailing NUL
 	return s, nil
 }
@@ -1184,6 +1438,9 @@ func (r *wireReader) readSignature() (string, error) {
 	if r.pos+int(n)+1 > len(r.buf) {
 		return "", io.ErrUnexpectedEOF
 	}
+	if r.buf[r.pos+int(n)] != 0 {
+		return "", errors.New("dbus signature missing NUL terminator")
+	}
 	s := string(r.buf[r.pos : r.pos+int(n)])
 	r.pos += int(n) + 1
 	return s, nil
@@ -1193,6 +1450,11 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 	if sig == "" {
 		return errors.New("empty type signature")
 	}
+	if err := r.enter(); err != nil {
+		r.depth--
+		return err
+	}
+	defer func() { r.depth-- }()
 	if dst.Kind() == reflect.Interface {
 		v, err := r.readAny(sig)
 		if err != nil {
@@ -1368,9 +1630,20 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 				}
 				dst.SetMapIndex(k, v)
 			}
+			if r.pos != endPos {
+				return fmt.Errorf("dict entries overran array length in %q", sig)
+			}
 		} else {
 			if dst.Kind() != reflect.Slice {
 				return fmt.Errorf("expected slice for %s, got %s", sig, dst.Type())
+			}
+			if elemSig == "y" && dst.Type() == reflect.TypeFor[[]byte]() {
+				// Fast path: byte arrays (icons, blobs) can be huge.
+				b := make([]byte, byteLen)
+				copy(b, r.buf[r.pos:endPos])
+				r.pos = endPos
+				dst.SetBytes(b)
+				return nil
 			}
 			slice := reflect.MakeSlice(dst.Type(), 0, 0)
 			elemType := dst.Type().Elem()
@@ -1380,6 +1653,9 @@ func (r *wireReader) readValue(sig string, dst reflect.Value) error {
 					return err
 				}
 				slice = reflect.Append(slice, elem)
+			}
+			if r.pos != endPos {
+				return fmt.Errorf("array elements overran declared length in %q", sig)
 			}
 			dst.Set(slice)
 		}
@@ -1417,6 +1693,11 @@ func (r *wireReader) readAny(sig string) (any, error) {
 	if sig == "" {
 		return nil, errors.New("empty type signature")
 	}
+	if err := r.enter(); err != nil {
+		r.depth--
+		return nil, err
+	}
+	defer func() { r.depth-- }()
 	switch sig[0] {
 	case 'y':
 		return r.readByte()
@@ -1510,6 +1791,35 @@ func (r *wireReader) readAny(sig string) (any, error) {
 			return nil, io.ErrUnexpectedEOF
 		}
 		endPos := r.pos + int(byteLen)
+		if elemSig[0] == '{' {
+			// Generic dict: keys are basic types, so they are always hashable.
+			if len(elemSig) < 4 || elemSig[len(elemSig)-1] != '}' {
+				return nil, fmt.Errorf("invalid dict sig %q", sig)
+			}
+			kvSigs, err := splitSignature(elemSig[1 : len(elemSig)-1])
+			if err != nil || len(kvSigs) != 2 || len(kvSigs[0]) != 1 || !strings.Contains("ybnqiuxtdsogh", kvSigs[0]) {
+				return nil, fmt.Errorf("invalid dict sig %q", sig)
+			}
+			m := map[any]any{}
+			for r.pos < endPos {
+				if err := r.align(8); err != nil {
+					return nil, err
+				}
+				k, err := r.readAny(kvSigs[0])
+				if err != nil {
+					return nil, err
+				}
+				v, err := r.readAny(kvSigs[1])
+				if err != nil {
+					return nil, err
+				}
+				m[k] = v
+			}
+			if r.pos != endPos {
+				return nil, fmt.Errorf("dict entries overran array length in %q", sig)
+			}
+			return m, nil
+		}
 		var out []any
 		for r.pos < endPos {
 			v, err := r.readAny(elemSig)
@@ -1517,6 +1827,9 @@ func (r *wireReader) readAny(sig string) (any, error) {
 				return nil, err
 			}
 			out = append(out, v)
+		}
+		if r.pos != endPos {
+			return nil, fmt.Errorf("array elements overran declared length in %q", sig)
 		}
 		return out, nil
 	case '(':
@@ -1611,7 +1924,19 @@ func toUint64(v any) (uint64, bool) {
 		if x >= 0 {
 			return uint64(x), true
 		}
+	case int8:
+		if x >= 0 {
+			return uint64(x), true
+		}
+	case int16:
+		if x >= 0 {
+			return uint64(x), true
+		}
 	case int32:
+		if x >= 0 {
+			return uint64(x), true
+		}
+	case int64:
 		if x >= 0 {
 			return uint64(x), true
 		}
@@ -1619,16 +1944,31 @@ func toUint64(v any) (uint64, bool) {
 	return 0, false
 }
 
-func uint64FromFloat64(f float64) uint64 {
-	var b bytes.Buffer
-	_ = binary.Write(&b, binary.LittleEndian, f)
-	return binary.LittleEndian.Uint64(b.Bytes())
+func isValidObjectPath(p string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	if p == "/" {
+		return true
+	}
+	if p[len(p)-1] == '/' {
+		return false
+	}
+	for i := 1; i < len(p); i++ {
+		c := p[i]
+		if c == '/' {
+			if p[i-1] == '/' {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
-func float64FromUint64(u uint64) float64 {
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], u)
-	var f float64
-	_ = binary.Read(bytes.NewReader(b[:]), binary.LittleEndian, &f)
-	return f
-}
+func uint64FromFloat64(f float64) uint64 { return math.Float64bits(f) }
+
+func float64FromUint64(u uint64) float64 { return math.Float64frombits(u) }

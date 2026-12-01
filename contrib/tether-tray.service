@@ -1,10 +1,12 @@
 [Unit]
 Description=tether system tray, settings WebUI, and control socket daemon
 After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/tether tray
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 

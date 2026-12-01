@@ -295,3 +295,113 @@ func TestTypeTextAbortCheck(t *testing.T) {
 		t.Fatalf("expected abort on 3rd character, got calls=%d", calls)
 	}
 }
+
+func TestExtendedKeysCombosCRLFAndCursorTracking(t *testing.T) {
+	// Every namedKey must fit within 1..248 enabled by configure().
+	for name, code := range namedKeys {
+		if code < 1 || code > 248 {
+			t.Fatalf("namedKey %q has code %d outside configured 1..248 range", name, code)
+		}
+	}
+
+	for _, pair := range []struct {
+		key  string
+		want uint16
+	}{
+		{"Home", KeyHome},
+		{"End", KeyEnd},
+		{"PageUp", KeyPageUp},
+		{"pgdn", KeyPageDown},
+		{"Insert", KeyInsert},
+		{"ArrowDown", KeyDown},
+		{"Control", KeyLeftCtrl},
+		{"rctrl", KeyRightCtrl},
+		{"altgr", KeyRightAlt},
+		{"F13", KeyF13},
+		{"PrintScreen", KeyPrint},
+	} {
+		got, err := ResolveKey(pair.key)
+		if err != nil || got != pair.want {
+			t.Fatalf("ResolveKey(%q) = %d, %v; want %d", pair.key, got, err, pair.want)
+		}
+	}
+
+	dev, err := OpenVirtualDevice("test-edge", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	// "ctrl++" zoom shortcut and standalone "+"
+	if err := dev.KeyCombo("ctrl++"); err != nil {
+		t.Fatalf("KeyCombo(ctrl++): %v", err)
+	}
+	if len(dev.Events) != 6 || dev.Events[1].Code != KeyEqual {
+		t.Fatalf("unexpected events for ctrl++: %+v", dev.Events)
+	}
+
+	// Duplicate modifier deduplication ("ctrl+lctrl+c" -> 2 unique keys = 6 events)
+	dev.Events = nil
+	if err := dev.KeyCombo("ctrl+lctrl+c"); err != nil {
+		t.Fatalf("KeyCombo(ctrl+lctrl+c): %v", err)
+	}
+	if len(dev.Events) != 6 {
+		t.Fatalf("expected 6 events for deduplicated ctrl+lctrl+c, got %d", len(dev.Events))
+	}
+
+	// Malformed combos rejected
+	for _, bad := range []string{"", "   ", "ctrl+", "+c", "ctrl+++c"} {
+		if err := dev.KeyCombo(bad); err == nil {
+			t.Fatalf("expected error for malformed combo %q", bad)
+		}
+	}
+
+	// CRLF "\r\n" types a single Enter without falling back to wl-copy paste
+	dev.Events = nil
+	dev.Pasted = nil
+	if err := dev.TypeTextWithDelay("a\r\nb", 0); err != nil {
+		t.Fatalf("TypeTextWithDelay CRLF: %v", err)
+	}
+	if len(dev.Pasted) != 0 {
+		t.Fatalf("expected 0 pasted runes for CRLF, got %q", dev.Pasted)
+	}
+	if len(dev.Events) != 12 { // 'a'(4) + Enter(4) + 'b'(4)
+		t.Fatalf("expected 12 events for 'a\\r\\nb', got %d", len(dev.Events))
+	}
+
+	// MoveRel updates tracked cursor position when seeded via SetCursorPos
+	dev.SetCursorPos(100, 100)
+	if err := dev.MoveRel(250, -30); err != nil {
+		t.Fatalf("MoveRel: %v", err)
+	}
+	if dev.cursorX != 350 || dev.cursorY != 70 {
+		t.Fatalf("expected cursor=(350,70) after MoveRel, got (%d,%d)", dev.cursorX, dev.cursorY)
+	}
+
+	// Back/forward mouse buttons supported
+	dev.Events = nil
+	if err := dev.Click("back"); err != nil {
+		t.Fatalf("Click(back): %v", err)
+	}
+	if len(dev.Events) != 4 || dev.Events[0].Code != BtnSide {
+		t.Fatalf("unexpected events for Click(back): %+v", dev.Events)
+	}
+
+	// AbortCheck stops KeyCombo, Click, Scroll, MoveRel, MoveAbs immediately with 0 emitted events
+	dev.Events = nil
+	dev.AbortCheck = func() error { return fmt.Errorf("aborted") }
+	for name, fn := range map[string]func() error{
+		"KeyCombo": func() error { return dev.KeyCombo("ctrl+c") },
+		"Click":    func() error { return dev.Click("left") },
+		"Scroll":   func() error { return dev.Scroll(1) },
+		"MoveRel":  func() error { return dev.MoveRel(5, 5) },
+		"MoveAbs":  func() error { return dev.MoveAbs(100, 100, 1920, 1080) },
+	} {
+		if err := fn(); err == nil {
+			t.Fatalf("%s: expected AbortCheck error", name)
+		}
+	}
+	if len(dev.Events) != 0 {
+		t.Fatalf("expected 0 emitted events when AbortCheck fails, got %d", len(dev.Events))
+	}
+}

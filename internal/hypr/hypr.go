@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const maxIPCResponseBytes = 64 << 20 // 64 MiB
 
 // Client communicates with Hyprland over its native Unix domain sockets.
 type Client struct {
@@ -25,15 +28,24 @@ type Client struct {
 
 // NewClient constructs a Hyprland IPC client from environment variables.
 func NewClient() (*Client, error) {
-	sig := os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
+	sig := strings.TrimSpace(os.Getenv("HYPRLAND_INSTANCE_SIGNATURE"))
 	if sig == "" {
 		return nil, errors.New("hypr: HYPRLAND_INSTANCE_SIGNATURE is not set")
+	}
+	if strings.Contains(sig, "/") || strings.Contains(sig, "..") {
+		return nil, fmt.Errorf("hypr: invalid HYPRLAND_INSTANCE_SIGNATURE %q", sig)
 	}
 	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
 	if runtimeDir == "" {
 		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
 	}
 	base := filepath.Join(runtimeDir, "hypr", sig)
+	if _, err := os.Stat(filepath.Join(base, ".socket.sock")); err != nil {
+		tmpBase := filepath.Join("/tmp/hypr", sig)
+		if _, tErr := os.Stat(filepath.Join(tmpBase, ".socket.sock")); tErr == nil {
+			base = tmpBase
+		}
+	}
 	return &Client{
 		SocketPath:      filepath.Join(base, ".socket.sock"),
 		EventSocketPath: filepath.Join(base, ".socket2.sock"),
@@ -41,8 +53,38 @@ func NewClient() (*Client, error) {
 	}, nil
 }
 
+func watchContextClose(ctx context.Context, c io.Closer) func() {
+	if ctx == nil || ctx.Done() == nil || c == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var once sync.Once
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-ctx.Done():
+			_ = c.Close()
+		case <-done:
+		}
+	}()
+	return func() {
+		once.Do(func() {
+			close(done)
+		})
+		wg.Wait()
+	}
+}
+
 // Send sends a raw Hyprland IPC command and returns the response bytes.
 func (c *Client) Send(ctx context.Context, cmd string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.SocketPath == "" {
 		return nil, errors.New("hypr: empty socket path")
 	}
@@ -64,17 +106,8 @@ func (c *Client) Send(ctx context.Context, cmd string) ([]byte, error) {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 	}
 
-	if ctx.Done() != nil {
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-			case <-done:
-			}
-		}()
-	}
+	stopWatch := watchContextClose(ctx, conn)
+	defer stopWatch()
 
 	if _, err := io.WriteString(conn, cmd); err != nil {
 		if ctx.Err() != nil {
@@ -82,12 +115,15 @@ func (c *Client) Send(ctx context.Context, cmd string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("hypr: write %q: %w", cmd, err)
 	}
-	data, err := io.ReadAll(conn)
+	data, err := io.ReadAll(io.LimitReader(conn, maxIPCResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("hypr: read response: %w", err)
+	}
+	if len(data) > maxIPCResponseBytes {
+		return nil, fmt.Errorf("hypr: response exceeds %d bytes", maxIPCResponseBytes)
 	}
 	return data, nil
 }
@@ -138,6 +174,7 @@ func (c *Client) DesktopGeometry(ctx context.Context) (minX, minY, width, height
 		Height    int32   `json:"height"`
 		Scale     float64 `json:"scale"`
 		Transform int32   `json:"transform"`
+		Disabled  bool    `json:"disabled"`
 	}
 	if err := json.Unmarshal(raw, &monitors); err != nil {
 		return 0, 0, 0, 0, fmt.Errorf("hypr: decode monitors: %w", err)
@@ -146,9 +183,13 @@ func (c *Client) DesktopGeometry(ctx context.Context) (minX, minY, width, height
 		return 0, 0, 0, 0, errors.New("hypr: no monitors returned")
 	}
 	var maxX, maxY int32
-	for i, m := range monitors {
+	found := false
+	for _, m := range monitors {
+		if m.Disabled || m.Width <= 0 || m.Height <= 0 {
+			continue
+		}
 		scale := m.Scale
-		if scale <= 0 {
+		if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) {
 			scale = 1.0
 		}
 		physW, physH := m.Width, m.Height
@@ -159,9 +200,10 @@ func (c *Client) DesktopGeometry(ctx context.Context) (minX, minY, width, height
 		lh := int32(math.Round(float64(physH) / scale))
 		right := m.X + lw
 		bottom := m.Y + lh
-		if i == 0 {
+		if !found {
 			minX, minY = m.X, m.Y
 			maxX, maxY = right, bottom
+			found = true
 			continue
 		}
 		if m.X < minX {
@@ -176,6 +218,9 @@ func (c *Client) DesktopGeometry(ctx context.Context) (minX, minY, width, height
 		if bottom > maxY {
 			maxY = bottom
 		}
+	}
+	if !found {
+		return 0, 0, 0, 0, errors.New("hypr: no active monitors returned")
 	}
 	w := maxX - minX
 	h := maxY - minY
@@ -257,6 +302,7 @@ func (c *Client) ActiveWindowOffset(ctx context.Context) (int32, int32, error) {
 // Dispatch executes a Hyprland dispatcher command, translating legacy dispatchers
 // to Hyprland 0.56.2 Lua expressions when needed.
 func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string) error {
+	dispatcher = strings.TrimSpace(dispatcher)
 	if dispatcher == "" {
 		return errors.New("hypr: empty dispatcher")
 	}
@@ -276,6 +322,7 @@ func (c *Client) Dispatch(ctx context.Context, dispatcher string, args ...string
 // TranslateDispatcher converts legacy Hyprland dispatchers into Hyprland 0.56.2
 // Lua dispatcher expressions, passing `hl.*` expressions through unchanged.
 func TranslateDispatcher(dispatcher string, args ...string) string {
+	dispatcher = strings.TrimSpace(dispatcher)
 	if strings.HasPrefix(dispatcher, "hl.") {
 		if len(args) == 0 {
 			return dispatcher
@@ -288,8 +335,8 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		return fmt.Sprintf("hl.dsp.exec_cmd(%s)", luaQuote(joined))
 	case "workspace":
 		if !strings.HasPrefix(joined, "+") && !strings.HasPrefix(joined, "-") {
-			if _, err := strconv.Atoi(joined); err == nil {
-				return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", joined)
+			if n, err := strconv.Atoi(joined); err == nil {
+				return fmt.Sprintf("hl.dsp.focus({ workspace = %d })", n)
 			}
 		}
 		return fmt.Sprintf("hl.dsp.focus({ workspace = %s })", luaQuote(joined))
@@ -323,8 +370,8 @@ func TranslateDispatcher(dispatcher string, args ...string) string {
 		return "hl.dsp.window.float()"
 	case "movetoworkspace":
 		if !strings.HasPrefix(joined, "+") && !strings.HasPrefix(joined, "-") {
-			if _, err := strconv.Atoi(joined); err == nil {
-				return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", joined)
+			if n, err := strconv.Atoi(joined); err == nil {
+				return fmt.Sprintf("hl.dsp.window.move({ workspace = %d })", n)
 			}
 		}
 		return fmt.Sprintf("hl.dsp.window.move({ workspace = %s })", luaQuote(joined))
@@ -402,7 +449,7 @@ func (c *Client) QueryCompact(ctx context.Context, endpoint string, verbose bool
 	case "workspaces":
 		return CompactJSONArray(raw, []string{"id", "name", "monitor", "windows", "hasfullscreen"})
 	case "monitors":
-		return CompactJSONArray(raw, []string{"id", "name", "width", "height", "refreshRate", "x", "y", "scale", "activeWorkspace", "focused"})
+		return CompactJSONArray(raw, []string{"id", "name", "width", "height", "refreshRate", "x", "y", "scale", "transform", "activeWorkspace", "focused"})
 	default:
 		return raw, nil
 	}
@@ -435,6 +482,12 @@ type Event struct {
 
 // SubscribeEvents streams events from .socket2.sock until ctx is cancelled or EOF.
 func (c *Client) SubscribeEvents(ctx context.Context, handler func(Event) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.EventSocketPath == "" {
 		return errors.New("hypr: empty event socket path")
 	}
@@ -448,19 +501,11 @@ func (c *Client) SubscribeEvents(ctx context.Context, handler func(Event) error)
 	}
 	defer conn.Close()
 
-	if ctx.Done() != nil {
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-			case <-done:
-			}
-		}()
-	}
+	stopWatch := watchContextClose(ctx, conn)
+	defer stopWatch()
 
 	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
 			return err

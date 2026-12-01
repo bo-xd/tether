@@ -54,6 +54,26 @@ type Result struct {
 
 // Capture grabs the screen (or region / active window) using grim and encodes it.
 func Capture(ctx context.Context, opts Options) (Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
+	format := strings.ToLower(strings.TrimSpace(opts.Format))
+	switch format {
+	case "", "jpeg", "jpg":
+		format = "jpeg"
+	case "png":
+	default:
+		return Result{}, fmt.Errorf("screen: unsupported format %q (expected jpeg or png)", format)
+	}
+
+	if !math.IsNaN(opts.Scale) && !math.IsInf(opts.Scale, 0) && (opts.Scale < 0 || opts.Scale > 4.0) {
+		return Result{}, fmt.Errorf("screen: scale %v out of range (expected 0 < scale <= 4, e.g. 0.5)", opts.Scale)
+	}
+
 	region := strings.TrimSpace(opts.Region)
 	if opts.ActiveWindow && region == "" {
 		var err error
@@ -65,16 +85,27 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
+		region = strings.TrimSpace(region)
 	}
 
-	grab := func() ([]byte, error) {
-		if opts.GrimFunc != nil {
-			return opts.GrimFunc(ctx, region)
+	var originX, originY, logicalW, logicalH int
+	if region != "" {
+		x, y, w, h, ok := parseRegion(region)
+		if !ok {
+			return Result{}, fmt.Errorf("screen: invalid region %q (expected \"x,y wxh\" with positive width and height, e.g. \"0,0 1920x1080\")", region)
 		}
-		return runGrim(ctx, region)
+		originX, originY, logicalW, logicalH = x, y, w, h
+		region = fmt.Sprintf("%d,%d %dx%d", x, y, w, h)
 	}
 
-	pngBytes, err := grab()
+	grab := func(gctx context.Context) ([]byte, error) {
+		if opts.GrimFunc != nil {
+			return opts.GrimFunc(gctx, region)
+		}
+		return runGrim(gctx, region)
+	}
+
+	pngBytes, err := grab(ctx)
 	if err != nil {
 		return Result{}, err
 	}
@@ -85,13 +116,21 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		}
 		deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 		baseline := pngBytes
-		for time.Now().Before(deadline) {
+		for {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				break
+			}
+			wait := 120 * time.Millisecond
+			if rem < wait {
+				wait = rem
+			}
 			select {
 			case <-ctx.Done():
 				return Result{}, ctx.Err()
-			case <-time.After(120 * time.Millisecond):
+			case <-time.After(wait):
 			}
-			next, err := grab()
+			next, err := grab(ctx)
 			if err != nil {
 				return Result{}, err
 			}
@@ -102,18 +141,15 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	var originX, originY, logicalW, logicalH int
-	if region != "" {
-		if x, y, w, h, ok := parseRegion(region); ok {
-			originX, originY, logicalW, logicalH = x, y, w, h
-		}
-	} else if opts.DesktopBoundsFunc != nil {
-		if x, y, w, h, bErr := opts.DesktopBoundsFunc(ctx); bErr == nil {
-			originX, originY, logicalW, logicalH = x, y, w, h
-		}
-	} else if opts.GrimFunc == nil {
-		if x, y, w, h, bErr := desktopLogicalBounds(ctx); bErr == nil {
-			originX, originY, logicalW, logicalH = x, y, w, h
+	if region == "" {
+		if opts.DesktopBoundsFunc != nil {
+			if x, y, w, h, bErr := opts.DesktopBoundsFunc(ctx); bErr == nil {
+				originX, originY, logicalW, logicalH = x, y, w, h
+			}
+		} else if opts.GrimFunc == nil {
+			if x, y, w, h, bErr := desktopLogicalBounds(ctx); bErr == nil {
+				originX, originY, logicalW, logicalH = x, y, w, h
+			}
 		}
 	}
 
@@ -123,15 +159,11 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	appliedScale := 1.0
-	if opts.Scale > 0 && opts.Scale != 1.0 && !math.IsInf(opts.Scale, 1) {
+	if opts.Scale > 0 && opts.Scale != 1.0 && !math.IsNaN(opts.Scale) && !math.IsInf(opts.Scale, 0) {
 		img = scaleImage(img, opts.Scale)
 		appliedScale = opts.Scale
 	}
 
-	format := strings.ToLower(strings.TrimSpace(opts.Format))
-	if format == "" {
-		format = "jpeg"
-	}
 	quality := opts.Quality
 	if quality <= 0 || quality > 100 {
 		quality = 60
@@ -139,8 +171,7 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 
 	var out bytes.Buffer
 	switch format {
-	case "jpeg", "jpg":
-		format = "jpeg"
+	case "jpeg":
 		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err != nil {
 			return Result{}, fmt.Errorf("screen: encode jpeg: %w", err)
 		}
@@ -148,8 +179,10 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		if err := png.Encode(&out, img); err != nil {
 			return Result{}, fmt.Errorf("screen: encode png: %w", err)
 		}
-	default:
-		return Result{}, fmt.Errorf("screen: unsupported format %q (expected jpeg or png)", format)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 
 	data := out.Bytes()
@@ -184,9 +217,14 @@ func runGrim(ctx context.Context, region string) ([]byte, error) {
 	if info, err := os.Stat(grimPath); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
 		p, lErr := exec.LookPath("grim")
 		if lErr != nil {
-			return nil, errors.New("screen: grim not found")
+			return nil, errors.New("screen: grim not found in PATH (install grim for Wayland screen capture)")
 		}
 		grimPath = p
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 	}
 	var args []string
 	if region != "" {
@@ -257,63 +295,21 @@ func desktopLogicalBounds(ctx context.Context) (int, int, int, int, error) {
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	raw, err := c.Monitors(ctx)
+	minX, minY, w, h, err := c.DesktopGeometry(ctx)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	var monitors []struct {
-		X         int     `json:"x"`
-		Y         int     `json:"y"`
-		Width     int     `json:"width"`
-		Height    int     `json:"height"`
-		Scale     float64 `json:"scale"`
-		Transform int     `json:"transform"`
-	}
-	if err := json.Unmarshal(raw, &monitors); err != nil {
-		return 0, 0, 0, 0, fmt.Errorf("screen: parse monitors: %w", err)
-	}
-	if len(monitors) == 0 {
-		return 0, 0, 0, 0, errors.New("screen: no monitors returned")
-	}
-	minX, minY := math.MaxInt, math.MaxInt
-	maxX, maxY := math.MinInt, math.MinInt
-	for _, m := range monitors {
-		scale := m.Scale
-		if scale <= 0 {
-			scale = 1
-		}
-		lw := float64(m.Width) / scale
-		lh := float64(m.Height) / scale
-		if m.Transform%2 == 1 {
-			lw, lh = lh, lw
-		}
-		w := int(math.Round(lw))
-		h := int(math.Round(lh))
-		if m.X < minX {
-			minX = m.X
-		}
-		if m.Y < minY {
-			minY = m.Y
-		}
-		if m.X+w > maxX {
-			maxX = m.X + w
-		}
-		if m.Y+h > maxY {
-			maxY = m.Y + h
-		}
-	}
-	if maxX <= minX || maxY <= minY {
-		return 0, 0, 0, 0, fmt.Errorf("screen: invalid monitor bounds %d,%d..%d,%d", minX, minY, maxX, maxY)
-	}
-	return minX, minY, maxX - minX, maxY - minY, nil
+	return int(minX), int(minY), int(w), int(h), nil
 }
 
+// scaleImage resizes src by scale using box-filter area averaging (preserving thin
+// HiDPI UI strokes when downscaling) with zero-allocation fast paths for RGBA/NRGBA.
 func scaleImage(src image.Image, scale float64) image.Image {
 	sb := src.Bounds()
 	sw := sb.Dx()
 	sh := sb.Dy()
-	dw := int(float64(sw) * scale)
-	dh := int(float64(sh) * scale)
+	dw := int(math.Round(float64(sw) * scale))
+	dh := int(math.Round(float64(sh) * scale))
 	if dw < 1 {
 		dw = 1
 	}
@@ -321,12 +317,91 @@ func scaleImage(src image.Image, scale float64) image.Image {
 		dh = 1
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+
+	switch s := src.(type) {
+	case *image.RGBA:
+		scalePix(dst, s.Pix, s.Stride, sw, sh, dw, dh, false)
+		return dst
+	case *image.NRGBA:
+		scalePix(dst, s.Pix, s.Stride, sw, sh, dw, dh, true)
+		return dst
+	}
+
 	for y := 0; y < dh; y++ {
-		sy := sb.Min.Y + (y*sh)/dh
+		y0 := sb.Min.Y + (y*sh)/dh
+		y1 := sb.Min.Y + ((y+1)*sh)/dh
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
 		for x := 0; x < dw; x++ {
-			sx := sb.Min.X + (x*sw)/dw
-			dst.Set(x, y, src.At(sx, sy))
+			x0 := sb.Min.X + (x*sw)/dw
+			x1 := sb.Min.X + ((x+1)*sw)/dw
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var rSum, gSum, bSum, aSum uint64
+			var n uint64
+			for sy := y0; sy < y1; sy++ {
+				for sx := x0; sx < x1; sx++ {
+					r, g, b, a := src.At(sx, sy).RGBA()
+					rSum += uint64(r)
+					gSum += uint64(g)
+					bSum += uint64(b)
+					aSum += uint64(a)
+					n++
+				}
+			}
+			di := y*dst.Stride + x*4
+			dst.Pix[di+0] = uint8((rSum / n) >> 8)
+			dst.Pix[di+1] = uint8((gSum / n) >> 8)
+			dst.Pix[di+2] = uint8((bSum / n) >> 8)
+			dst.Pix[di+3] = uint8((aSum / n) >> 8)
 		}
 	}
 	return dst
+}
+
+func scalePix(dst *image.RGBA, srcPix []byte, srcStride, sw, sh, dw, dh int, premultiply bool) {
+	for y := 0; y < dh; y++ {
+		y0 := (y * sh) / dh
+		y1 := ((y + 1) * sh) / dh
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		diRow := y * dst.Stride
+		for x := 0; x < dw; x++ {
+			x0 := (x * sw) / dw
+			x1 := ((x + 1) * sw) / dw
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			var rSum, gSum, bSum, aSum uint32
+			var n uint32
+			for sy := y0; sy < y1; sy++ {
+				siRow := sy * srcStride
+				for sx := x0; sx < x1; sx++ {
+					si := siRow + sx*4
+					r := uint32(srcPix[si+0])
+					g := uint32(srcPix[si+1])
+					b := uint32(srcPix[si+2])
+					a := uint32(srcPix[si+3])
+					if premultiply && a < 255 {
+						r = (r*a + 127) / 255
+						g = (g*a + 127) / 255
+						b = (b*a + 127) / 255
+					}
+					rSum += r
+					gSum += g
+					bSum += b
+					aSum += a
+					n++
+				}
+			}
+			di := diRow + x*4
+			dst.Pix[di+0] = uint8(rSum / n)
+			dst.Pix[di+1] = uint8(gSum / n)
+			dst.Pix[di+2] = uint8(bSum / n)
+			dst.Pix[di+3] = uint8(aSum / n)
+		}
+	}
 }

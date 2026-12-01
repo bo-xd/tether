@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var sniInstanceSeq atomic.Uint32
 
 const (
 	sniPath      ObjectPath = "/StatusNotifierItem"
@@ -120,6 +123,16 @@ type Tray struct {
 	iconPaused   []IconPixmap
 }
 
+// watcherMatchRule follows the StatusNotifierWatcher's owner so the item can
+// re-register after the bar/host restarts (or starts after us).
+const watcherMatchRule = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='" + watcherDest + "'"
+
+// menuItemRemoved matches D-Bus signature (as) entries of ItemsPropertiesUpdated: (ias).
+type menuItemRemoved struct {
+	ID    int32
+	Names []string
+}
+
 // NewTray creates a Tray instance with pre-rendered ARGB32 icons.
 func NewTray(initial State, cb Callbacks) *Tray {
 	return &Tray{
@@ -148,9 +161,11 @@ func (t *Tray) Start() error {
 
 // StartWithConn attaches the Tray to an existing DBusConn and registers with StatusNotifierWatcher.
 func (t *Tray) StartWithConn(conn *DBusConn) error {
+	seq := sniInstanceSeq.Add(1)
 	t.mu.Lock()
 	t.conn = conn
-	t.busName = fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
+	t.busName = fmt.Sprintf("org.kde.StatusNotifierItem-%d-%d", os.Getpid(), seq)
+	busName := t.busName
 	t.mu.Unlock()
 
 	conn.RegisterObject(sniPath, t.handleSNIMethod)
@@ -161,21 +176,59 @@ func (t *Tray) StartWithConn(conn *DBusConn) error {
 	conn.RegisterProperties(menuPath, menuIface, &menuPropProvider{t: t})
 	conn.RegisterIntrospection(menuPath, menuIntrospectXML)
 
-	if _, err := conn.RequestName(t.busName, 0); err != nil {
-		return fmt.Errorf("request bus name %s: %w", t.busName, err)
+	const (
+		nameReplyPrimaryOwner = 1
+		nameReplyAlreadyOwner = 4
+	)
+	reply, err := conn.RequestName(busName, 0)
+	if err != nil {
+		return fmt.Errorf("request bus name %s: %w", busName, err)
+	}
+	if reply != nameReplyPrimaryOwner && reply != nameReplyAlreadyOwner {
+		return fmt.Errorf("bus name %s not acquired (reply=%d)", busName, reply)
 	}
 
-	if _, err := conn.Call(
-		watcherDest,
-		watcherPath,
-		watcherIface,
-		"RegisterStatusNotifierItem",
-		"s",
-		t.busName,
-	); err != nil {
+	// Subscribe before the first registration attempt so no watcher start is missed.
+	conn.OnSignal(t.handleBusSignal)
+	if err := conn.AddMatch(watcherMatchRule); err != nil {
+		fmt.Fprintf(os.Stderr, "tether tray: cannot watch for StatusNotifierWatcher restarts: %v\n", err)
+	}
+
+	// A missing watcher (bar not started yet) is not fatal: the control socket and
+	// WebUI keep working, and we register as soon as a watcher appears.
+	if err := t.registerWithWatcher(); err != nil {
+		fmt.Fprintf(os.Stderr, "tether tray: no StatusNotifierWatcher yet (%v); will register when one appears\n", err)
+	}
+	return nil
+}
+
+func (t *Tray) registerWithWatcher() error {
+	t.mu.RLock()
+	conn, name := t.conn, t.busName
+	t.mu.RUnlock()
+	if conn == nil {
+		return fmt.Errorf("tray not connected")
+	}
+	if _, err := conn.Call(watcherDest, watcherPath, watcherIface, "RegisterStatusNotifierItem", "s", name); err != nil {
 		return fmt.Errorf("RegisterStatusNotifierItem: %w", err)
 	}
 	return nil
+}
+
+// handleBusSignal re-registers when a StatusNotifierWatcher takes ownership of its name.
+// It runs on the D-Bus read loop, so the blocking Call happens on its own goroutine.
+func (t *Tray) handleBusSignal(msg *DBusMessage) {
+	if msg.Interface != "org.freedesktop.DBus" || msg.Member != "NameOwnerChanged" || msg.Signature != "sss" {
+		return
+	}
+	var name, oldOwner, newOwner string
+	if err := UnmarshalBody(msg.Signature, msg.Body, &name, &oldOwner, &newOwner); err != nil {
+		return
+	}
+	if name != watcherDest || newOwner == "" {
+		return
+	}
+	go func() { _ = t.registerWithWatcher() }()
 }
 
 // Close closes the underlying D-Bus connection.
@@ -189,18 +242,53 @@ func (t *Tray) Close() error {
 	return nil
 }
 
-// UpdateState updates the tray state and emits D-Bus signals if connected.
+// Closed returns a channel that closes when the underlying D-Bus connection closes,
+// or nil if the tray has no active D-Bus connection.
+func (t *Tray) Closed() <-chan struct{} {
+	t.mu.RLock()
+	conn := t.conn
+	t.mu.RUnlock()
+	if conn != nil {
+		return conn.Closed()
+	}
+	return nil
+}
+
+// UpdateState updates the tray state and emits only the D-Bus signals whose
+// visible content actually changed (so an open menu is not rebuilt every tick).
 func (t *Tray) UpdateState(st State) {
 	t.mu.Lock()
+	old := t.state
 	t.state = st
-	t.revision++
+	toggles := func(s State) [7]bool {
+		return [7]bool{s.Paused, s.ReadOnly, s.AllowExec, s.AllowHypr, s.AllowUinput, s.AllowCDP, s.AllowScreen}
+	}
+	layoutChanged := toggles(old) != toggles(st)
+	actionChanged := actionStatusLabel(old) != actionStatusLabel(st)
+	if layoutChanged || actionChanged {
+		t.revision++
+	}
 	rev := t.revision
+	iconChanged := old.Paused != st.Paused || old.ReadOnly != st.ReadOnly
+	tipChanged := modeLabel(old) != modeLabel(st) || actionChanged
 	conn := t.conn
 	t.mu.Unlock()
 
-	if conn != nil {
+	if conn == nil {
+		return
+	}
+	switch {
+	case layoutChanged:
 		_ = conn.EmitSignal(menuPath, menuIface, "LayoutUpdated", "ui", rev, int32(0))
+	case actionChanged:
+		// Only the "Last: ..." label moved; avoid a full layout refresh.
+		updated := []MenuItemProps{{ID: menuLastAction, Properties: map[string]Variant{"label": {"s", escapeMenuLabel(actionStatusLabel(st))}}}}
+		_ = conn.EmitSignal(menuPath, menuIface, "ItemsPropertiesUpdated", "a(ia{sv})a(ias)", updated, []menuItemRemoved{})
+	}
+	if iconChanged {
 		_ = conn.EmitSignal(sniPath, sniIface, "NewIcon", "")
+	}
+	if tipChanged {
 		_ = conn.EmitSignal(sniPath, sniIface, "NewToolTip", "")
 	}
 }
@@ -273,6 +361,7 @@ func (p *sniPropProvider) GetAllProperties(iface string) (map[string]Variant, er
 		"Status":              {"s", "Active"},
 		"WindowId":            {"i", int32(0)},
 		"IconName":            {"s", ""},
+		"IconThemePath":       {"s", ""},
 		"IconPixmap":          {"a(iiay)", icon},
 		"OverlayIconName":     {"s", ""},
 		"OverlayIconPixmap":   {"a(iiay)", []IconPixmap{}},
@@ -375,6 +464,9 @@ func (t *Tray) handleMenuMethod(msg *DBusMessage) (string, []any, error) {
 		if err := UnmarshalBody(msg.Signature, msg.Body, &id, &eventID, &data, &timestamp); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
+		if _, ok := t.itemProps(id, nil); !ok {
+			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{fmt.Sprintf("unknown menu id %d", id)}}
+		}
 		t.handleMenuEvent(id, eventID)
 		return "", nil, nil
 
@@ -383,24 +475,49 @@ func (t *Tray) handleMenuMethod(msg *DBusMessage) (string, []any, error) {
 		if err := UnmarshalBody(msg.Signature, msg.Body, &events); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
+		idErrors := []int32{}
 		for _, ev := range events {
+			if _, ok := t.itemProps(ev.ID, nil); !ok {
+				idErrors = append(idErrors, ev.ID)
+				continue
+			}
 			t.handleMenuEvent(ev.ID, ev.EventID)
 		}
-		return "ai", []any{[]int32{}}, nil
+		return "ai", []any{idErrors}, nil
 
 	case "AboutToShow":
 		var id int32
 		if err := UnmarshalBody(msg.Signature, msg.Body, &id); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		return "b", []any{false}, nil
+		if _, ok := t.itemProps(id, nil); !ok {
+			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{fmt.Sprintf("unknown menu id %d", id)}}
+		}
+		t.mu.RLock()
+		needUpdate := id == menuRoot && !t.state.LastActionTime.IsZero()
+		t.mu.RUnlock()
+		return "b", []any{needUpdate}, nil
 
 	case "AboutToShowGroup":
 		var ids []int32
 		if err := UnmarshalBody(msg.Signature, msg.Body, &ids); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		return "aiai", []any{[]int32{}, []int32{}}, nil
+		t.mu.RLock()
+		st := t.state
+		t.mu.RUnlock()
+		updates := []int32{}
+		idErrors := []int32{}
+		for _, id := range ids {
+			if _, ok := menuItemProps(st, id, nil); !ok {
+				idErrors = append(idErrors, id)
+				continue
+			}
+			if id == menuRoot && !st.LastActionTime.IsZero() {
+				updates = append(updates, id)
+			}
+		}
+		return "aiai", []any{updates, idErrors}, nil
 
 	default:
 		return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownMethod", Body: []any{msg.Member}}
@@ -516,8 +633,10 @@ func openSettingsFallback(webUIURL string) {
 	}
 	cfgPath := filepath.Join(home, ".config", "tether", "config.json")
 	if editor := os.Getenv("EDITOR"); editor != "" {
-		startAndReap(editor, cfgPath)
-		return
+		if f := strings.Fields(editor); len(f) > 0 {
+			startAndReap(f[0], append(f[1:], cfgPath)...)
+			return
+		}
 	}
 	startAndReap("xdg-open", cfgPath)
 }
@@ -618,7 +737,7 @@ func menuItemProps(st State, id int32, propNames []string) (map[string]Variant, 
 		}
 	case menuLastAction:
 		all = map[string]Variant{
-			"label":   {"s", actionStatusLabel(st)},
+			"label":   {"s", escapeMenuLabel(actionStatusLabel(st))},
 			"enabled": {"b", false},
 			"visible": {"b", true},
 		}
@@ -700,14 +819,32 @@ func modeLabel(st State) string {
 }
 
 func actionStatusLabel(st State) string {
-	if strings.TrimSpace(st.LastTool) == "" || st.LastActionTime.IsZero() {
+	tool := strings.ReplaceAll(strings.TrimSpace(st.LastTool), "\x00", "")
+	if tool == "" || st.LastActionTime.IsZero() {
 		return "Status: Idle"
 	}
-	age := time.Since(st.LastActionTime).Round(time.Second)
-	if age < 0 {
-		age = 0
+	return fmt.Sprintf("Last: %s (%s)", tool, formatAge(time.Since(st.LastActionTime)))
+}
+
+// escapeMenuLabel doubles underscores so com.canonical.dbusmenu hosts do not
+// consume underscores in tool names (e.g. "hypr_clients") as mnemonics.
+func escapeMenuLabel(s string) string {
+	return strings.ReplaceAll(s, "_", "__")
+}
+
+// formatAge renders a coarse "N ago" so the tray label (and the signals it
+// triggers) changes every few seconds at most, not on every refresh tick.
+func formatAge(age time.Duration) string {
+	switch {
+	case age < 5*time.Second:
+		return "just now"
+	case age < time.Minute:
+		return fmt.Sprintf("%ds ago", int(age/(5*time.Second))*5)
+	case age < time.Hour:
+		return fmt.Sprintf("%dm ago", int(age/time.Minute))
+	default:
+		return fmt.Sprintf("%dh ago", int(age/time.Hour))
 	}
-	return fmt.Sprintf("Last: %s (%s ago)", st.LastTool, age)
 }
 
 // --- Embedded ARGB32 Icon Renderer ---
@@ -717,8 +854,8 @@ func renderStatusIcon(size int, a, r, g, b byte, pausedBars bool) []byte {
 	buf := make([]byte, size*size*4)
 	cx := float64(size-1) / 2.0
 	cy := float64(size-1) / 2.0
-	outerR := float64(size)*0.42
-	innerR := float64(size)*0.24
+	outerR := float64(size) * 0.42
+	innerR := float64(size) * 0.24
 
 	for y := 0; y < size; y++ {
 		for x := 0; x < size; x++ {
@@ -776,6 +913,7 @@ const sniIntrospectXML = `<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Objec
     <property name="Status" type="s" access="read"/>
     <property name="WindowId" type="i" access="read"/>
     <property name="IconName" type="s" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
     <property name="IconPixmap" type="a(iiay)" access="read"/>
     <property name="OverlayIconName" type="s" access="read"/>
     <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
@@ -856,6 +994,10 @@ const menuIntrospectXML = `<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Obje
     <signal name="LayoutUpdated">
       <arg name="revision" type="u"/>
       <arg name="parent" type="i"/>
+    </signal>
+    <signal name="ItemsPropertiesUpdated">
+      <arg name="updatedProps" type="a(ia{sv})"/>
+      <arg name="removedProps" type="a(ias)"/>
     </signal>
   </interface>
 </node>`

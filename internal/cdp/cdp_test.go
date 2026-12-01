@@ -535,9 +535,232 @@ func TestCaptureScreenshotScaleUsesViewportSizeAndClick(t *testing.T) {
 	}
 
 	// Verify domSummaryJS includes viewport clipping and viewport/dpr metadata.
-	for _, want := range []string{"inner_width", "inner_height", "dpr: window.devicePixelRatio", "r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh"} {
+	for _, want := range []string{"inner_width", "inner_height", "dpr: window.devicePixelRatio", "r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh", "CSS.escape", "nth-of-type"} {
 		if !strings.Contains(domSummaryJS, want) {
 			t.Fatalf("domSummaryJS missing %q", want)
 		}
+	}
+}
+
+func writeRawServerFrame(w io.Writer, b0, b1 byte, payload []byte) error {
+	if _, err := w.Write([]byte{b0, b1}); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		_, err := w.Write(payload)
+		return err
+	}
+	return nil
+}
+
+func TestWSFragmentationControlFramesAndProtocolErrors(t *testing.T) {
+	// 1. Fragmented text message with interleaved Ping -> client replies Pong and assembles message,
+	// followed by a 2-byte Close frame echoed back.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		accept := computeAccept(r.Header.Get("Sec-WebSocket-Key"))
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		if r.URL.Path == "/missing-upgrade" {
+			_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+			_ = rw.Flush()
+			return
+		}
+
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		_ = rw.Flush()
+
+		// Fragment 1 (FIN=0, Text=0x1): "hel"
+		_ = writeRawServerFrame(conn, 0x01, 3, []byte("hel"))
+		// Interleaved Ping (FIN=1, Ping=0x9): "hb"
+		_ = writeRawServerFrame(conn, 0x89, 2, []byte("hb"))
+		// Read client's Pong
+		pongData, pongOp, err := readClientFrame(rw.Reader)
+		if err != nil || pongOp != 0xA || string(pongData) != "hb" {
+			return
+		}
+		// Continuation (FIN=1, Cont=0x0): "lo!"
+		_ = writeRawServerFrame(conn, 0x80, 3, []byte("lo!"))
+
+		// Send 2-byte Close (1000 normal closure)
+		_ = writeRawServerFrame(conn, 0x88, 2, []byte{0x03, 0xe8})
+		_, _, _ = readClientFrame(rw.Reader)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsBase := "ws://" + strings.TrimPrefix(srv.URL, "http://")
+
+	if _, err := DialWS(ctx, wsBase+"/missing-upgrade"); err == nil || !strings.Contains(err.Error(), "Upgrade") {
+		t.Fatalf("expected missing Upgrade header error, got %v", err)
+	}
+
+	ws, err := DialWS(ctx, wsBase+"/frag")
+	if err != nil {
+		t.Fatalf("DialWS: %v", err)
+	}
+	defer ws.Close()
+
+	msg, err := ws.ReadMessage()
+	if err != nil || string(msg) != "hello!" {
+		t.Fatalf("ReadMessage fragmented = %q, %v; want \"hello!\"", msg, err)
+	}
+	if _, err := ws.ReadMessage(); err != io.EOF {
+		t.Fatalf("expected io.EOF on close frame, got %v", err)
+	}
+
+	// 2. Protocol violations in frame headers.
+	badFrames := []struct {
+		name string
+		raw  []byte
+		want string
+	}{
+		{"rsv bit set", []byte{0x91, 0x00}, "RSV"},
+		{"fragmented ping", []byte{0x09, 0x00}, "fragmented control"},
+		{"oversized ping", []byte{0x89, 126, 0x00, 126}, "control frame payload too large"},
+		{"1-byte close", []byte{0x88, 0x01, 0x03}, "1-byte close"},
+		{"unexpected continuation", []byte{0x80, 0x02, 'h', 'i'}, "unexpected continuation"},
+		{"new data mid-fragment", []byte{0x01, 0x01, 'a', 0x81, 0x01, 'b'}, "before fragmented message completed"},
+	}
+	for _, tc := range badFrames {
+		c := &WSConn{br: bufio.NewReader(bytes.NewReader(tc.raw))}
+		_, err := c.ReadMessage()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+		}
+	}
+}
+
+func TestCDPErrorDataFormatNormalizationAndPreCancelledCall(t *testing.T) {
+	var mousePayloads []string
+	var receivedFrames int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/json/version" {
+			_, _ = w.Write([]byte(`{"Browser":"Chrome/131.0"}`))
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		accept := computeAccept(r.Header.Get("Sec-WebSocket-Key"))
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		_ = rw.Flush()
+
+		for {
+			data, opcode, err := readClientFrame(rw.Reader)
+			if err != nil || opcode == 0x8 {
+				return
+			}
+			receivedFrames++
+			var req rpcRequest
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			var resp map[string]any
+			switch req.Method {
+			case "Page.navigate":
+				resp = map[string]any{
+					"id": req.ID,
+					"error": map[string]any{
+						"code":    -32602,
+						"message": "Invalid parameters",
+						"data":    "Cannot navigate to invalid URL",
+					},
+				}
+			case "Runtime.evaluate":
+				resp = map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"exceptionDetails": map[string]any{
+							"text": "Uncaught",
+							"exception": map[string]any{
+								"description": "SyntaxError: invalid selector",
+							},
+						},
+					},
+				}
+			case "Page.captureScreenshot":
+				pBytes, _ := json.Marshal(req.Params)
+				resp = map[string]any{"id": req.ID, "result": map[string]any{"data": string(pBytes)}}
+			case "Input.dispatchMouseEvent":
+				pBytes, _ := json.Marshal(req.Params)
+				mousePayloads = append(mousePayloads, string(pBytes))
+				resp = map[string]any{"id": req.ID, "result": map[string]any{}}
+			default:
+				resp = map[string]any{"id": req.ID, "result": map[string]any{}}
+			}
+			b, _ := json.Marshal(resp)
+			_ = writeServerTextFrame(conn, b)
+		}
+	}))
+	defer srv.Close()
+
+	// BaseURL without http:// scheme should normalize cleanly.
+	bareHost := strings.TrimPrefix(srv.URL, "http://")
+	ver, err := VersionInfo(context.Background(), bareHost)
+	if err != nil || !strings.Contains(string(ver), "131.0") {
+		t.Fatalf("VersionInfo bare host failed: %v, %s", err, ver)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := Connect(ctx, "ws://"+bareHost)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close()
+
+	// Pre-cancelled context must NOT write a frame over WS.
+	cancelledCtx, cancelImm := context.WithCancel(context.Background())
+	cancelImm()
+	if _, err := conn.Navigate(cancelledCtx, "https://example.com"); err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if receivedFrames != 0 {
+		t.Fatalf("expected 0 frames sent for pre-cancelled Call, got %d", receivedFrames)
+	}
+
+	// rpcError.Data detail included in error string.
+	if _, err := conn.Navigate(ctx, "bad://url"); err == nil || !strings.Contains(err.Error(), "Cannot navigate to invalid URL") {
+		t.Fatalf("expected rpcError data detail, got %v", err)
+	}
+
+	// ClickSelector surfaces exception.description rather than bare "Uncaught".
+	if err := conn.ClickSelector(ctx, "button#:bad"); err == nil || !strings.Contains(err.Error(), "SyntaxError: invalid selector") {
+		t.Fatalf("expected exception description in ClickSelector error, got %v", err)
+	}
+
+	// CaptureScreenshot normalizes "JPG" -> "jpeg" and rejects unsupported formats.
+	shot, err := conn.CaptureScreenshot(ctx, &ScreenshotOptions{Format: "JPG", Quality: 75})
+	if err != nil || !strings.Contains(shot, `"format":"jpeg"`) || !strings.Contains(shot, `"quality":75`) {
+		t.Fatalf("CaptureScreenshot JPG normalization failed: %v, %s", err, shot)
+	}
+	if _, err := conn.CaptureScreenshot(ctx, &ScreenshotOptions{Format: "bmp"}); err == nil {
+		t.Fatal("expected error for unsupported screenshot format bmp")
+	}
+
+	// DispatchMouse with button="none" on mouseMoved omits clickCount; right mousePressed sets buttons=2.
+	if err := conn.DispatchMouse(ctx, "mouseMoved", 10, 20, "none"); err != nil {
+		t.Fatalf("DispatchMouse mouseMoved: %v", err)
+	}
+	if err := conn.DispatchMouse(ctx, "mousePressed", 10, 20, "right"); err != nil {
+		t.Fatalf("DispatchMouse mousePressed: %v", err)
+	}
+	if len(mousePayloads) != 2 || strings.Contains(mousePayloads[0], "clickCount") || !strings.Contains(mousePayloads[1], `"buttons":2`) {
+		t.Fatalf("unexpected mouse payloads: %v", mousePayloads)
 	}
 }

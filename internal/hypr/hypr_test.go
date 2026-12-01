@@ -157,12 +157,12 @@ func TestDesktopBounds(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		monitors  string
-		wantMinX  int32
-		wantMinY  int32
-		wantW     int32
-		wantH     int32
+		name     string
+		monitors string
+		wantMinX int32
+		wantMinY int32
+		wantW    int32
+		wantH    int32
 	}{
 		{
 			name:     "hidpi scale 2",
@@ -342,5 +342,74 @@ func TestSubscribeEventsStopsImmediatelyOnCancelAndSkipsEmptyLines(t *testing.T)
 	}
 	if len(got) != 1 || got[0].Name != "workspace" || got[0].Data != "1" {
 		t.Fatalf("expected only first non-empty event before cancel, got %+v", got)
+	}
+}
+
+func TestDisabledMonitorsTransformCompactAndLargeEvent(t *testing.T) {
+	// 1. Disabled monitor at (0,0) must not stretch DesktopGeometry origin.
+	sock := startMockHyprSocket(t, func(cmd string) string {
+		if cmd == "j/monitors" {
+			return `[
+				{"id":0,"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":2,"transform":0,"disabled":true},
+				{"id":1,"name":"DP-1","x":1920,"y":100,"width":1920,"height":1080,"scale":1,"transform":1,"disabled":false,"availableModes":["1920x1080@60Hz"]}
+			]`
+		}
+		return "unknown"
+	})
+	c := &Client{SocketPath: sock, Timeout: time.Second}
+	minX, minY, w, h, err := c.DesktopGeometry(context.Background())
+	if err != nil {
+		t.Fatalf("DesktopGeometry: %v", err)
+	}
+	if minX != 1920 || minY != 100 || w != 1080 || h != 1920 {
+		t.Fatalf("DesktopGeometry = (%d,%d %dx%d), want (1920,100 1080x1920)", minX, minY, w, h)
+	}
+
+	// 2. QueryCompact monitors preserves "transform" while stripping "availableModes".
+	compactMon, err := c.QueryCompact(context.Background(), "monitors", false)
+	if err != nil {
+		t.Fatalf("QueryCompact monitors: %v", err)
+	}
+	if !strings.Contains(string(compactMon), `"transform":1`) || strings.Contains(string(compactMon), "availableModes") {
+		t.Fatalf("unexpected compact monitors JSON: %s", compactMon)
+	}
+
+	// 3. Whitespace-only dispatcher rejected; path-traversal HYPRLAND_INSTANCE_SIGNATURE rejected.
+	if err := c.Dispatch(context.Background(), "   "); err == nil {
+		t.Fatal("expected error for whitespace-only dispatcher")
+	}
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "../escape")
+	if _, err := NewClient(); err == nil {
+		t.Fatal("expected error for path-traversal HYPRLAND_INSTANCE_SIGNATURE")
+	}
+
+	// 4. SubscribeEvents handles lines > 64 KiB (default Scanner limit).
+	evSock := filepath.Join(t.TempDir(), ".socket2.sock")
+	ln, err := net.Listen("unix", evSock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	bigPayload := strings.Repeat("x", 100*1024)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "activewindow>>kitty,"+bigPayload+"\n")
+	}()
+
+	ec := &Client{EventSocketPath: evSock}
+	var gotEv []Event
+	if err := ec.SubscribeEvents(context.Background(), func(ev Event) error {
+		gotEv = append(gotEv, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("SubscribeEvents >64KiB line failed: %v", err)
+	}
+	if len(gotEv) != 1 || len(gotEv[0].Data) != len("kitty,")+len(bigPayload) {
+		t.Fatalf("unexpected large event: count=%d len=%d", len(gotEv), len(gotEv[0].Data))
 	}
 }

@@ -195,3 +195,30 @@ func TestConcurrentAndInputSpeedDefaults(t *testing.T) {
 		t.Fatalf("expected InputSpeed clamped to 10.0, got %v", got)
 	}
 }
+
+func TestMultiWildcardPatternAcrossSlash(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	m, err := LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := m.Update(func(c *Config) {
+		c.CDPDenyPatterns = append(c.CDPDenyPatterns, "https://*.internal/*admin*")
+		c.WindowDenyPatterns = append(c.WindowDenyPatterns, "*vault*/*")
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	if err := m.CheckCDP("navigate", "https://portal.internal/v1/admin/users", true); err == nil {
+		t.Fatal("expected multi-wildcard CDP pattern with slashes to deny")
+	}
+	if err := m.CheckCDP("navigate", "chrome://settings/passwords", true); err == nil {
+		t.Fatal("expected chrome://settings/passwords to be denied")
+	}
+	if !m.IsWindowDenied("app", "My Vault / Secrets") {
+		t.Fatal("expected multi-wildcard window pattern with slash to deny")
+	}
+	if err := m.CheckExec("cat /tmp/.env.local", ""); err == nil {
+		t.Fatal("expected .env* path pattern to deny command referencing /tmp/.env.local")
+	}
+}

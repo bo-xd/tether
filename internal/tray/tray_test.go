@@ -426,4 +426,219 @@ func TestResolveInputOffsetsNegativeMonitorOrigin(t *testing.T) {
 	if req.X != 105 || req.Y != 89 || req.ScreenW != 3360 || req.ScreenH != 1080 {
 		t.Fatalf("got (%d,%d) on %dx%d, want (105,89) on 3360x1080", req.X, req.Y, req.ScreenW, req.ScreenH)
 	}
+
+	// Mixed sequence: step 0 uses desktop geometry (ScreenW=0), step 1 is already
+	// normalized to an explicit ScreenW/ScreenH with ActiveWindow=false and must NOT
+	// have minX subtracted.
+	mixed := InputRequest{
+		Kind: "sequence",
+		Steps: []uinput.SequenceStep{
+			{Action: "click_at", X: -1800, Y: 100},
+			{Action: "click_at", X: 500, Y: 400, ScreenW: 1920, ScreenH: 1080, ActiveWindow: false},
+		},
+	}
+	if err := ResolveInputOffsets(context.Background(), &mixed); err != nil {
+		t.Fatalf("ResolveInputOffsets mixed sequence: %v", err)
+	}
+	if mixed.Steps[0].X != 120 || mixed.Steps[0].Y != 100 || mixed.Steps[0].ScreenW != 3360 {
+		t.Fatalf("step 0 unexpected: %+v", mixed.Steps[0])
+	}
+	if mixed.Steps[1].X != 500 || mixed.Steps[1].Y != 400 || mixed.Steps[1].ScreenW != 1920 {
+		t.Fatalf("step 1 should preserve pre-normalized coordinates, got %+v", mixed.Steps[1])
+	}
+}
+
+func TestWebUISecurityHeadersCookieAndAllFields(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := policy.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	ui, err := NewWebUI(mgr, nil)
+	if err != nil {
+		t.Fatalf("NewWebUI: %v", err)
+	}
+	if err := ui.Start(); err != nil {
+		t.Fatalf("ui.Start: %v", err)
+	}
+	defer ui.Close()
+
+	h := ui.Handler()
+	boundHost := strings.TrimPrefix(ui.URL(), "http://")
+	boundHost, _, _ = strings.Cut(boundHost, "/")
+
+	// 1. Reject DNS rebinding Host header when listener is active.
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/?token="+ui.Token(), nil)
+	req.Host = "evil.example"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for mismatched Host header, got %d", rec.Code)
+	}
+
+	// 2. Reject cross-origin Origin header.
+	req = httptest.NewRequest(http.MethodPost, "http://"+boundHost+"/api/reload", nil)
+	req.Host = boundHost
+	req.Header.Set("Origin", "http://evil.example")
+	req.Header.Set("X-Session-Token", ui.Token())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin Origin header, got %d", rec.Code)
+	}
+
+	// 3. Valid GET /?token=... sets security headers + HttpOnly SameSite=Strict cookie;
+	// cookie works for GET / (browser refresh), but NOT for POST /api/config (CSRF safety).
+	req = httptest.NewRequest(http.MethodGet, "http://"+boundHost+"/?token="+ui.Token(), nil)
+	req.Host = boundHost
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on index, got %d", rec.Code)
+	}
+	for _, hdr := range []string{"Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Cache-Control"} {
+		if rec.Header().Get(hdr) == "" {
+			t.Fatalf("missing security header %s", hdr)
+		}
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected single HttpOnly SameSite=Strict cookie, got %+v", cookies)
+	}
+
+	// Refresh GET / using only the cookie succeeds.
+	req = httptest.NewRequest(http.MethodGet, "http://"+boundHost+"/", nil)
+	req.Host = boundHost
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on cookie-authenticated GET /, got %d", rec.Code)
+	}
+
+	// POST /api/config with ONLY cookie (no X-Session-Token) must fail with 401.
+	req = httptest.NewRequest(http.MethodPost, "http://"+boundHost+"/api/config", strings.NewReader(`{}`))
+	req.Host = boundHost
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on cookie-only POST /api/config, got %d", rec.Code)
+	}
+
+	// 4. CDPAllowDomains, AuditCapacity, and pattern trimming round-trip cleanly.
+	cfgIn := policy.DefaultConfig()
+	cfgIn.CDPAllowDomains = []string{"  github.com ", "", "localhost"}
+	cfgIn.AuditCapacity = 250
+	b, _ := json.Marshal(cfgIn)
+	req = httptest.NewRequest(http.MethodPost, "http://"+boundHost+"/api/config", bytes.NewReader(b))
+	req.Host = boundHost
+	req.Header.Set("X-Session-Token", ui.Token())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/config failed: %d %s", rec.Code, rec.Body.String())
+	}
+	saved := mgr.Config()
+	if len(saved.CDPAllowDomains) != 2 || saved.CDPAllowDomains[0] != "github.com" || saved.AuditCapacity != 250 {
+		t.Fatalf("unexpected saved config: domains=%v auditCap=%d", saved.CDPAllowDomains, saved.AuditCapacity)
+	}
+
+	// 5. Oversized POST body (> 1 MiB) is rejected with 400.
+	huge := `{"exec_deny_patterns":["` + strings.Repeat("x", webUIMaxBodyBytes+1024) + `"]}`
+	req = httptest.NewRequest(http.MethodPost, "http://"+boundHost+"/api/config", strings.NewReader(huge))
+	req.Host = boundHost
+	req.Header.Set("X-Session-Token", ui.Token())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for oversized POST body, got %d", rec.Code)
+	}
+}
+
+func TestControlSocketSafetyAndLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	mgr, err := policy.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	// 1. Refuse to clobber a regular file at sockPath.
+	regularFile := filepath.Join(dir, "not-a-sock")
+	if err := os.WriteFile(regularFile, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := StartControlServer(regularFile, mgr, nil, nil); err == nil {
+		t.Fatal("expected StartControlServer to refuse overwriting regular file")
+	}
+
+	// 2. Refuse to hijack an already-listening control socket.
+	sockPath := filepath.Join(dir, "tether.sock")
+	srv1, err := StartControlServer(sockPath, mgr, nil, nil)
+	if err != nil {
+		t.Fatalf("StartControlServer 1: %v", err)
+	}
+	defer srv1.Close()
+
+	fi, err := os.Stat(sockPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected socket mode 0600, got info=%v err=%v", fi, err)
+	}
+
+	if _, err := StartControlServer(sockPath, mgr, nil, nil); err == nil {
+		t.Fatal("expected second StartControlServer on live socket to fail")
+	}
+
+	// 3. Oversized request line returns structured error instead of silent hang.
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(strings.Repeat("a", 300*1024) + "\n"))
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("ReadBytes after oversized line: %v", err)
+	}
+	var resp ControlResponse
+	if err := json.Unmarshal(line, &resp); err != nil || resp.OK || !strings.Contains(resp.Error, "too large") {
+		t.Fatalf("expected too-large error response, got %+v (err=%v)", resp, err)
+	}
+
+	// 4. Close is idempotent and unblocks RunWithOptions cleanly.
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("second Close should be nil, got: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	runSock := filepath.Join(dir, "run.sock")
+	go func() {
+		done <- RunWithOptions(ctx, Options{
+			ConfigPath: cfgPath,
+			SocketPath: runSock,
+			SkipDBus:   true,
+		})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(runSock); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWithOptions returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunWithOptions did not exit after ctx cancel")
+	}
 }

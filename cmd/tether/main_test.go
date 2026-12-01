@@ -89,6 +89,17 @@ func TestCLIInputMoveAbsAndClickAtDryRun(t *testing.T) {
 		t.Fatalf("unexpected click-at output: %q", out.String())
 	}
 
+	// Dry-run without explicit screen bounds should work even when Hyprland is unavailable.
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", "")
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI(ctx, pm, []string{"input", "--dry-run", "click-at", "500", "300"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("click-at dry-run without bounds exit %d: %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "dry-run:") {
+		t.Fatalf("unexpected click-at dry-run without bounds output: %q", out.String())
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	seqJSON := `[{"action":"move","dx":5,"dy":5},{"action":"type","text":"hi"}]`

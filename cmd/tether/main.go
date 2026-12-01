@@ -92,12 +92,12 @@ Usage:
   tether <command> [options] [args]
 
 Commands:
-  run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell, --full-output)
+  run     Execute a command or shell snippet (--timeout 30s, --cwd dir, --shell, --json, --full-output)
   hypr    Hyprland IPC (--verbose, workspaces, clients, activewindow, monitors, dispatch <args...>)
-  input   Virtual keyboard/mouse via /dev/uinput (--dry-run, type, key, move, move-abs, click, click-at, scroll)
-  screen  Capture screen/region/active window via grim (--active-window, --region, --format, --quality, --scale, --output, --base64)
+  input   Virtual keyboard/mouse via /dev/uinput (--dry-run, --delay-ms, --speed, --expect-window, --active-window, type, key, move, move-abs, click, click-at, scroll, sequence)
+  screen  Capture screen/region/active window via grim (--active-window, --region, --format, --quality, --scale, --output, --base64, --wait-change)
   cdp     Chrome DevTools Protocol (--port 9222, --verbose, version, targets, navigate, eval, dom-summary, screenshot)
-  a11y    Query AT-SPI2 accessibility tree (--app substr, --max-depth 12, --max-items 80)
+  a11y    Query AT-SPI2 accessibility tree (--app substr, --role substr, --text substr, --max-depth 12, --max-items 80)
   mcp     Start stdio JSON-RPC 2.0 MCP server (policy-enforced)
   tray    Start system tray + local settings WebUI + control socket daemon
   version Print version
@@ -307,7 +307,7 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 	fs.SetOutput(stderr)
 	dryRun := fs.Bool("dry-run", false, "record events without opening /dev/uinput")
 	delayMs := fs.Int("delay-ms", -1, "inter-key delay in ms for type (-1 uses human-paced default)")
-	speed := fs.Float64("speed", 1.0, "pointer speed multiplier (e.g. 2.0 for faster local UI moves)")
+	speed := fs.Float64("speed", 0, "pointer speed multiplier (0 uses policy input_speed)")
 	expectWindow := fs.String("expect-window", "", "abort unless active window class/title contains this substring")
 	activeWin := fs.Bool("active-window", false, "interpret move-abs/click-at coordinates relative to active window")
 	if err := fs.Parse(args); err != nil {
@@ -371,15 +371,10 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 				return 2
 			}
 		}
-		rw, rh, errResolve := resolveDesktopBounds(ctx, int32(w), int32(h))
-		if errResolve != nil {
-			fmt.Fprintf(stderr, "%v\n", errResolve)
-			return 1
-		}
 		req.X = int32(x)
 		req.Y = int32(y)
-		req.ScreenW = rw
-		req.ScreenH = rh
+		req.ScreenW = int32(w)
+		req.ScreenH = int32(h)
 	case "click":
 		req.Button = "left"
 		if len(rest) >= 2 {
@@ -417,15 +412,10 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 				btn = rest[5]
 			}
 		}
-		rw, rh, errResolve := resolveDesktopBounds(ctx, int32(w), int32(h))
-		if errResolve != nil {
-			fmt.Fprintf(stderr, "%v\n", errResolve)
-			return 1
-		}
 		req.X = int32(x)
 		req.Y = int32(y)
-		req.ScreenW = rw
-		req.ScreenH = rh
+		req.ScreenW = int32(w)
+		req.ScreenH = int32(h)
 		req.Button = btn
 	case "scroll":
 		if len(rest) < 2 {
@@ -456,17 +446,6 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 		if errJSON := json.Unmarshal([]byte(rawSeq), &steps); errJSON != nil {
 			fmt.Fprintf(stderr, "input sequence: invalid JSON: %v\n", errJSON)
 			return 2
-		}
-		for i := range steps {
-			if (steps[i].Action == "move_abs" || steps[i].Action == "click_at") && (steps[i].ScreenW <= 0 || steps[i].ScreenH <= 0) {
-				rw, rh, errResolve := resolveDesktopBounds(ctx, steps[i].ScreenW, steps[i].ScreenH)
-				if errResolve != nil {
-					fmt.Fprintf(stderr, "%v\n", errResolve)
-					return 1
-				}
-				steps[i].ScreenW = rw
-				steps[i].ScreenH = rh
-			}
 		}
 		req.Steps = steps
 	default:
@@ -502,6 +481,17 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 		return 1
 	}
 	defer dev.Close()
+	if pm != nil {
+		if spd := pm.Config().InputSpeed; spd > 0 {
+			dev.Speed = spd
+		}
+		if !*dryRun {
+			action := rest[0]
+			dev.AbortCheck = func() error {
+				return pm.CheckUinput(action)
+			}
+		}
+	}
 
 	if !*dryRun {
 		if *expectWindow != "" {
@@ -517,6 +507,10 @@ func cmdInput(ctx context.Context, pm *policy.Manager, args []string, stdin io.R
 		}
 		if hc, err := hypr.NewClient(); err == nil {
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
+				if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+					cx -= minX
+					cy -= minY
+				}
 				dev.SetCursorPos(cx, cy)
 			}
 		}
@@ -739,27 +733,6 @@ func checkActiveWindowCLI(ctx context.Context, pm *policy.Manager) error {
 		return fmt.Errorf("policy denied: active window %q is restricted", win.Class)
 	}
 	return nil
-}
-
-func resolveDesktopBounds(ctx context.Context, w, h int32) (int32, int32, error) {
-	if w > 0 && h > 0 {
-		return w, h, nil
-	}
-	hc, err := hypr.NewClient()
-	if err != nil {
-		return 0, 0, fmt.Errorf("auto-resolve screen bounds: %w", err)
-	}
-	bw, bh, err := hc.DesktopBounds(ctx)
-	if err != nil {
-		return 0, 0, fmt.Errorf("auto-resolve screen bounds: %w", err)
-	}
-	if w <= 0 {
-		w = bw
-	}
-	if h <= 0 {
-		h = bh
-	}
-	return w, h, nil
 }
 
 func cmdScreen(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {

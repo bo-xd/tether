@@ -1,6 +1,7 @@
 package uinput
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -110,14 +111,29 @@ func (d *Device) scaledSleep(ms int) {
 		return
 	}
 	spd := d.Speed
-	if spd <= 0 {
+	if spd <= 0 || math.IsNaN(spd) || math.IsInf(spd, 0) {
 		spd = 1.0
+	} else if spd < 0.1 {
+		spd = 0.1
+	} else if spd > 20.0 {
+		spd = 20.0
 	}
 	scaled := int(math.Round(float64(ms) / spd))
 	if scaled < 1 {
 		scaled = 1
 	}
 	time.Sleep(time.Duration(scaled) * time.Millisecond)
+}
+
+func clampAddInt32(a, b int32) int32 {
+	sum := int64(a) + int64(b)
+	if sum > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if sum < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(sum)
 }
 
 // SetCursorPos seeds the device's known starting cursor position in compositor coordinates.
@@ -139,6 +155,12 @@ func OpenVirtualDevice(name string, dryRun bool) (*Device, error) {
 
 	f, err := os.OpenFile("/dev/uinput", os.O_WRONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return nil, fmt.Errorf("uinput: open /dev/uinput: %w (hint: grant access via udev rule or input/uinput group)", err)
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
+			return nil, fmt.Errorf("uinput: open /dev/uinput: %w (hint: load kernel module with 'modprobe uinput')", err)
+		}
 		return nil, fmt.Errorf("uinput: open /dev/uinput: %w", err)
 	}
 
@@ -174,7 +196,7 @@ func (d *Device) configure(name string) error {
 			return fmt.Errorf("uinput: UI_SET_KEYBIT(%d): %w", code, err)
 		}
 	}
-	for _, btn := range []uint16{BtnLeft, BtnRight, BtnMiddle} {
+	for _, btn := range []uint16{BtnLeft, BtnRight, BtnMiddle, BtnSide, BtnExtra} {
 		if err := d.ioctl(uiSetKeyBit, uintptr(btn)); err != nil {
 			return fmt.Errorf("uinput: UI_SET_KEYBIT(btn %d): %w", btn, err)
 		}
@@ -261,7 +283,9 @@ func (d *Device) TypeText(text string) error {
 }
 
 func wlCopy(s string) error {
-	return exec.Command("wl-copy", "--", s).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "wl-copy", "--", s).Run()
 }
 
 func (d *Device) pasteRune(r rune) error {
@@ -277,7 +301,14 @@ func (d *Device) pasteRune(r rune) error {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	return d.KeyCombo("ctrl+v")
+	if err := d.emitComboCodes([]uint16{KeyLeftCtrl, KeyV}); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		// Allow target Wayland client to read clipboard pipe before next selection change.
+		d.scaledSleep(25)
+	}
+	return nil
 }
 
 // TypeTextWithDelay types a string with a base inter-key delay in milliseconds.
@@ -293,6 +324,10 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 	var prev rune
 	runes := []rune(text)
 	for i, r := range runes {
+		// Normalize CRLF ("\r\n") into a single Enter keystroke.
+		if r == '\r' && i+1 < len(runes) && runes[i+1] == '\n' {
+			continue
+		}
 		if err := d.checkAbort(); err != nil {
 			return err
 		}
@@ -341,7 +376,7 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			var pause int
 			switch {
 			case roll < 50:
-				pause = (delayMs * 5) / 10 + rand.Intn(delayMs/2+1)
+				pause = (delayMs*5)/10 + rand.Intn(delayMs/2+1)
 			case roll < 85:
 				pause = delayMs + rand.Intn(delayMs+1)
 			default:
@@ -357,11 +392,50 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 	return nil
 }
 
+func splitKeyCombo(combo string) ([]string, error) {
+	s := strings.TrimSpace(combo)
+	if s == "" {
+		return nil, errors.New("uinput: empty key combo")
+	}
+	if s == "+" {
+		return []string{"+"}, nil
+	}
+	var parts []string
+	for len(s) > 0 {
+		idx := strings.IndexByte(s, '+')
+		if idx < 0 {
+			parts = append(parts, s)
+			break
+		}
+		if idx == 0 {
+			return nil, fmt.Errorf("uinput: invalid key combo %q", combo)
+		}
+		tok := strings.TrimSpace(s[:idx])
+		if tok == "" {
+			return nil, fmt.Errorf("uinput: invalid key combo %q", combo)
+		}
+		parts = append(parts, tok)
+		rest := strings.TrimSpace(s[idx+1:])
+		if rest == "" {
+			return nil, fmt.Errorf("uinput: invalid key combo %q", combo)
+		}
+		if rest == "+" {
+			parts = append(parts, "+")
+			break
+		}
+		s = rest
+	}
+	return parts, nil
+}
+
 // KeyCombo presses and releases a key combination such as "ctrl+c" or "super+enter".
 func (d *Device) KeyCombo(combo string) error {
-	parts := strings.Split(combo, "+")
-	if len(parts) == 0 || strings.TrimSpace(combo) == "" {
-		return fmt.Errorf("uinput: empty key combo")
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
+	parts, err := splitKeyCombo(combo)
+	if err != nil {
+		return err
 	}
 	codes := make([]uint16, 0, len(parts))
 	for _, p := range parts {
@@ -369,8 +443,21 @@ func (d *Device) KeyCombo(combo string) error {
 		if err != nil {
 			return err
 		}
-		codes = append(codes, c)
+		dup := false
+		for _, existing := range codes {
+			if existing == c {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			codes = append(codes, c)
+		}
 	}
+	return d.emitComboCodes(codes)
+}
+
+func (d *Device) emitComboCodes(codes []uint16) error {
 	for _, c := range codes {
 		if err := d.emit(EvKey, c, 1); err != nil {
 			return err
@@ -378,6 +465,9 @@ func (d *Device) KeyCombo(combo string) error {
 	}
 	if err := d.sync(); err != nil {
 		return err
+	}
+	if !d.DryRun {
+		d.scaledSleep(12)
 	}
 	for i := len(codes) - 1; i >= 0; i-- {
 		if err := d.emit(EvKey, codes[i], 0); err != nil {
@@ -391,6 +481,9 @@ func (d *Device) KeyCombo(combo string) error {
 // Moves with max(|dx|, |dy|) > 20 are smoothly interpolated using cubicEase
 // while ensuring integer step deltas sum to the exact (dx, dy).
 func (d *Device) MoveRel(dx, dy int32) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
 	absDX := int64(dx)
 	if absDX < 0 {
 		absDX = -absDX
@@ -415,7 +508,14 @@ func (d *Device) MoveRel(dx, dy int32) error {
 				return err
 			}
 		}
-		return d.sync()
+		if err := d.sync(); err != nil {
+			return err
+		}
+		if d.hasCursor {
+			d.cursorX = clampAddInt32(d.cursorX, dx)
+			d.cursorY = clampAddInt32(d.cursorY, dy)
+		}
+		return nil
 	}
 
 	dist := math.Hypot(float64(dx), float64(dy))
@@ -457,6 +557,10 @@ func (d *Device) MoveRel(dx, dy int32) error {
 		if err := d.sync(); err != nil {
 			return err
 		}
+		if d.hasCursor {
+			d.cursorX = clampAddInt32(d.cursorX, stepDX)
+			d.cursorY = clampAddInt32(d.cursorY, stepDY)
+		}
 		if !d.DryRun && i < steps {
 			if err := d.checkAbort(); err != nil {
 				return err
@@ -488,6 +592,9 @@ func cubicEase(delta float64) float64 {
 // using the cubic polynomial trajectory F(delta) = a*delta^3 + b*delta^2 + c*delta.
 // If screenW or screenH <= 0, x/y are used directly.
 func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
 	startX, startY := float64(d.cursorX), float64(d.cursorY)
 	if !d.hasCursor {
 		startX, startY = 0, 0
@@ -596,8 +703,11 @@ func scaleAbs(v, max int32) int32 {
 	return int32((int64(v) * 32767) / int64(max))
 }
 
-// Click presses and releases a mouse button ("left", "right", or "middle").
+// Click presses and releases a mouse button ("left", "right", "middle", "back", or "forward").
 func (d *Device) Click(button string) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
 	var btn uint16
 	switch strings.ToLower(strings.TrimSpace(button)) {
 	case "", "left":
@@ -606,6 +716,10 @@ func (d *Device) Click(button string) error {
 		btn = BtnRight
 	case "middle":
 		btn = BtnMiddle
+	case "back", "side":
+		btn = BtnSide
+	case "forward", "extra":
+		btn = BtnExtra
 	default:
 		return fmt.Errorf("uinput: unknown button %q", button)
 	}
@@ -626,6 +740,9 @@ func (d *Device) Click(button string) error {
 
 // Scroll emits a relative wheel scroll event (positive = up, negative = down).
 func (d *Device) Scroll(delta int32) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
 	if err := d.emit(EvRel, RelWheel, delta); err != nil {
 		return err
 	}
@@ -634,16 +751,16 @@ func (d *Device) Scroll(delta int32) error {
 
 // SequenceStep represents a single step in a batched input sequence.
 type SequenceStep struct {
-	Action       string `json:"action"` // type, key, move, move_abs, click, click_at, scroll, sleep_ms
-	Text         string `json:"text,omitempty"`
-	Combo        string `json:"combo,omitempty"`
-	DX           int32  `json:"dx,omitempty"`
-	DY           int32  `json:"dy,omitempty"`
-	X            int32  `json:"x,omitempty"`
-	Y            int32  `json:"y,omitempty"`
-	ScreenW      int32  `json:"screen_w,omitempty"`
-	ScreenH      int32  `json:"screen_h,omitempty"`
-	ActiveWindow bool   `json:"active_window,omitempty"`
+	Action       string  `json:"action"` // type, key, move, move_abs, click, click_at, scroll, sleep_ms
+	Text         string  `json:"text,omitempty"`
+	Combo        string  `json:"combo,omitempty"`
+	DX           int32   `json:"dx,omitempty"`
+	DY           int32   `json:"dy,omitempty"`
+	X            int32   `json:"x,omitempty"`
+	Y            int32   `json:"y,omitempty"`
+	ScreenW      int32   `json:"screen_w,omitempty"`
+	ScreenH      int32   `json:"screen_h,omitempty"`
+	ActiveWindow bool    `json:"active_window,omitempty"`
 	Button       string  `json:"button,omitempty"`
 	Delta        int32   `json:"delta,omitempty"`
 	SleepMs      int     `json:"sleep_ms,omitempty"`
@@ -687,7 +804,19 @@ func (d *Device) ExecuteSequenceWithGuard(steps []SequenceStep, checkStep func(i
 			stepErr = d.Scroll(s.Delta)
 		case "sleep_ms":
 			if !d.DryRun && s.SleepMs > 0 {
-				time.Sleep(time.Duration(s.SleepMs) * time.Millisecond)
+				rem := s.SleepMs
+				for rem > 0 {
+					if err := d.checkAbort(); err != nil {
+						stepErr = err
+						break
+					}
+					chunk := 50
+					if rem < chunk {
+						chunk = rem
+					}
+					time.Sleep(time.Duration(chunk) * time.Millisecond)
+					rem -= chunk
+				}
 			}
 		default:
 			stepErr = fmt.Errorf("unknown action %q", s.Action)

@@ -38,10 +38,10 @@ type Config struct {
 // DefaultConfig returns sane default policy settings.
 func DefaultConfig() Config {
 	return Config{
-		Paused:      false,
-		ReadOnly:    false,
-		AllowExec:   true,
-		AllowHypr:   true,
+		Paused:          false,
+		ReadOnly:        false,
+		AllowExec:       true,
+		AllowHypr:       true,
 		AllowUinput:     true,
 		AllowCDP:        true,
 		AllowScreen:     true,
@@ -517,13 +517,13 @@ func matchPath(target, pattern string) bool {
 	return false
 }
 
-// matchPattern supports `*` wildcards (via filepath.Match) or substring match when no wildcard is present.
+// matchPattern supports `*`/`?` wildcards (matching across `/`) or substring match when no wildcard is present.
 func matchPattern(s, pat string) bool {
 	if strings.ContainsAny(pat, "*?") {
-		if ok, _ := filepath.Match(pat, s); ok {
+		if globMatch(pat, s) {
 			return true
 		}
-		// Also check trimmed wildcard as substring for patterns like "*bank*".
+		// Also check trimmed wildcard as substring for patterns like ".env*" against "cat /tmp/.env.local".
 		trimmed := strings.Trim(pat, "*?")
 		if trimmed != "" && !strings.ContainsAny(trimmed, "*?") {
 			return strings.Contains(s, trimmed)
@@ -531,6 +531,33 @@ func matchPattern(s, pat string) bool {
 		return false
 	}
 	return strings.Contains(s, pat)
+}
+
+// globMatch matches s against pat where '*' matches any sequence of bytes
+// (including '/') and '?' matches any single byte.
+func globMatch(pat, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pat) && (pat[pi] == '?' || pat[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pat) && pat[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
 }
 
 func matchAllowedDomain(rawURL string, allowDomains []string) bool {

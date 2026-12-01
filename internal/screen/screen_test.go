@@ -177,3 +177,54 @@ func TestCaptureHiDPIScaleMetadata(t *testing.T) {
 		t.Fatalf("unexpected region HiDPI metadata: %+v", res2)
 	}
 }
+
+func TestCaptureRegionScaleValidationAndBoxDownscale(t *testing.T) {
+	grimCalled := false
+	_, err := Capture(context.Background(), Options{
+		Region: "10,20,300,200", // invalid syntax
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			grimCalled = true
+			return makeTestPNG(10, 10), nil
+		},
+	})
+	if err == nil || grimCalled {
+		t.Fatalf("expected invalid region error before GrimFunc, got err=%v grimCalled=%v", err, grimCalled)
+	}
+
+	// Out-of-range finite scale (e.g. 50 passed instead of 0.5) must error instead of OOMing.
+	for _, badScale := range []float64{-0.5, 50.0} {
+		_, err := Capture(context.Background(), Options{
+			Scale: badScale,
+			GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+				grimCalled = true
+				return makeTestPNG(10, 10), nil
+			},
+		})
+		if err == nil || grimCalled {
+			t.Fatalf("scale=%v: expected range error before GrimFunc, got err=%v grimCalled=%v", badScale, err, grimCalled)
+		}
+	}
+
+	// Pre-cancelled context returns context.Canceled immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Capture(cctx, Options{}); err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// Box-averaging downscale at 0.5 preserves odd-column 1px white stroke (instead of dropping to 0).
+	src := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			v := uint8(0)
+			if x == 1 { // odd column that point-sampling at x=0,2 would completely miss
+				v = 200
+			}
+			src.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	scaled := scaleImage(src, 0.5).(*image.RGBA)
+	if scaled.RGBAAt(0, 0).R == 0 {
+		t.Fatalf("expected box-averaged pixel (0,0) to retain odd-column stroke, got 0")
+	}
+}

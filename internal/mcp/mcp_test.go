@@ -215,7 +215,7 @@ func TestMCPCDPTargetURLPolicy(t *testing.T) {
 	srv.CDPBaseURL = cdpSrv.URL
 
 	tools := []struct {
-		name string
+		name  string
 		extra string
 	}{
 		{"cdp_eval", `"expression":"1+1"`},
@@ -450,5 +450,35 @@ func TestMCPCDPClickAndToolDescriptions(t *testing.T) {
 	})
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "read-only") {
 		t.Fatalf("expected read-only denial for cdp_click, got %+v", res)
+	}
+}
+
+func TestMCPRequiredArgValidation(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"exec", `{"command":"   "}`, "command is required"},
+		{"hypr_dispatch", `{"dispatcher":""}`, "dispatcher is required"},
+		{"cdp_navigate", `{"url":""}`, "url is required"},
+		{"cdp_eval", `{"expression":"  "}`, "expression is required"},
+		{"cdp_click", `{}`, "requires selector or both x and y"},
+	}
+	for _, tc := range cases {
+		res := srv.callTool(context.Background(), toolCallParams{
+			Name:      tc.name,
+			Arguments: json.RawMessage(tc.args),
+		})
+		if !res.IsError || !strings.Contains(res.Content[0].Text, tc.want) {
+			t.Fatalf("%s(%s): expected error %q, got %+v", tc.name, tc.args, tc.want, res)
+		}
 	}
 }

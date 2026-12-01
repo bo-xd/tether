@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -13,13 +14,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	wsGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxWSFrameSize = 64 << 20 // 64 MiB
+	wsGUID                  = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxWSFrameSize          = 64 << 20 // 64 MiB max frame/message payload
+	defaultHandshakeTimeout = 10 * time.Second
 )
 
 // WSConn is a minimal zero-dependency RFC 6455 WebSocket client connection.
@@ -29,30 +32,45 @@ type WSConn struct {
 	wmu  sync.Mutex
 }
 
-// DialWS connects to a ws:// endpoint and performs the RFC 6455 handshake.
+// DialWS connects to a ws:// or wss:// endpoint and performs the RFC 6455 handshake.
 func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("cdp/ws: parse url: %w", err)
 	}
-	if u.Scheme != "ws" {
-		return nil, fmt.Errorf("cdp/ws: unsupported scheme %q (expected ws)", u.Scheme)
+	if u.Scheme != "ws" && u.Scheme != "wss" {
+		return nil, fmt.Errorf("cdp/ws: unsupported scheme %q (expected ws or wss)", u.Scheme)
 	}
 	if u.Hostname() == "" {
 		return nil, errors.New("cdp/ws: missing host")
 	}
 	host := u.Host
 	if u.Port() == "" {
-		host = net.JoinHostPort(u.Hostname(), "80")
+		defaultPort := "80"
+		if u.Scheme == "wss" {
+			defaultPort = "443"
+		}
+		host = net.JoinHostPort(u.Hostname(), defaultPort)
 	}
 
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", host)
+	var conn net.Conn
+	if u.Scheme == "wss" {
+		td := &tls.Dialer{Config: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}
+		conn, err = td.DialContext(ctx, "tcp", host)
+	} else {
+		var d net.Dialer
+		conn, err = d.DialContext(ctx, "tcp", host)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("cdp/ws: dial %s: %w", host, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(defaultHandshakeTimeout))
 	}
 	handshakeDone := make(chan struct{})
 	var wg sync.WaitGroup
@@ -92,6 +110,9 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("cdp/ws: write handshake: %w", err)
 	}
 
@@ -99,6 +120,9 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
 		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("cdp/ws: read handshake response: %w", err)
 	}
 	_ = resp.Body.Close()
@@ -106,6 +130,10 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		_ = conn.Close()
 		return nil, fmt.Errorf("cdp/ws: unexpected status %d", resp.StatusCode)
+	}
+	if !headerHasToken(resp.Header, "Upgrade", "websocket") || !headerHasToken(resp.Header, "Connection", "upgrade") {
+		_ = conn.Close()
+		return nil, errors.New("cdp/ws: missing Upgrade: websocket or Connection: Upgrade header")
 	}
 
 	expectedAccept := computeAccept(wsKey)
@@ -123,6 +151,17 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 	return &WSConn{conn: conn, br: br}, nil
 }
 
+func headerHasToken(h http.Header, key, want string) bool {
+	for _, v := range h.Values(key) {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func computeAccept(key string) string {
 	h := sha1.Sum([]byte(key + wsGUID))
 	return base64.StdEncoding.EncodeToString(h[:])
@@ -136,6 +175,9 @@ func (w *WSConn) WriteText(payload []byte) error {
 func (w *WSConn) writeFrame(opcode byte, payload []byte) error {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
+	if w.conn == nil {
+		return errors.New("cdp/ws: connection closed")
+	}
 
 	var hdr [14]byte
 	hdr[0] = 0x80 | (opcode & 0x0f)
@@ -161,25 +203,21 @@ func (w *WSConn) writeFrame(opcode byte, payload []byte) error {
 	copy(hdr[idx:idx+4], mask[:])
 	idx += 4
 
-	masked := make([]byte, n)
+	frame := make([]byte, idx+n)
+	copy(frame[:idx], hdr[:idx])
 	for i := 0; i < n; i++ {
-		masked[i] = payload[i] ^ mask[i%4]
+		frame[idx+i] = payload[i] ^ mask[i%4]
 	}
 
-	if _, err := w.conn.Write(hdr[:idx]); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := w.conn.Write(masked); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := w.conn.Write(frame)
+	return err
 }
 
-// ReadMessage reads the next complete text/binary message, handling control frames.
+// ReadMessage reads the next complete text/binary message, handling control frames
+// and enforcing RFC 6455 fragmentation and size invariants.
 func (w *WSConn) ReadMessage() ([]byte, error) {
 	var assembled []byte
+	inFragment := false
 	for {
 		fin, opcode, payload, err := w.readFrame()
 		if err != nil {
@@ -187,18 +225,37 @@ func (w *WSConn) ReadMessage() ([]byte, error) {
 		}
 		switch opcode {
 		case 0x8: // Close
-			_ = w.writeFrame(0x8, nil)
+			var reply []byte
+			if len(payload) >= 2 {
+				reply = payload[:2]
+			}
+			_ = w.writeFrame(0x8, reply)
 			return nil, io.EOF
 		case 0x9: // Ping
 			_ = w.writeFrame(0xA, payload)
 			continue
 		case 0xA: // Pong
 			continue
-		case 0x0, 0x1, 0x2:
+		case 0x0: // Continuation
+			if !inFragment {
+				return nil, errors.New("cdp/ws: unexpected continuation frame")
+			}
+			if uint64(len(assembled))+uint64(len(payload)) > maxWSFrameSize {
+				return nil, fmt.Errorf("cdp/ws: message too large (exceeds %d bytes)", maxWSFrameSize)
+			}
 			assembled = append(assembled, payload...)
 			if fin {
 				return assembled, nil
 			}
+		case 0x1, 0x2: // Text, Binary
+			if inFragment {
+				return nil, errors.New("cdp/ws: new data frame before fragmented message completed")
+			}
+			if fin {
+				return payload, nil
+			}
+			inFragment = true
+			assembled = append(assembled[:0], payload...)
 		default:
 			return nil, fmt.Errorf("cdp/ws: unsupported opcode %d", opcode)
 		}
@@ -210,10 +267,22 @@ func (w *WSConn) readFrame() (bool, byte, []byte, error) {
 	if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
 		return false, 0, nil, err
 	}
+	if hdr[0]&0x70 != 0 {
+		return false, 0, nil, fmt.Errorf("cdp/ws: unexpected non-zero RSV bits (0x%02x)", hdr[0]&0x70)
+	}
 	fin := (hdr[0] & 0x80) != 0
 	opcode := hdr[0] & 0x0f
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7f)
+
+	if opcode >= 0x8 {
+		if !fin {
+			return false, 0, nil, errors.New("cdp/ws: fragmented control frame")
+		}
+		if length > 125 {
+			return false, 0, nil, fmt.Errorf("cdp/ws: control frame payload too large (%d bytes)", length)
+		}
+	}
 
 	switch length {
 	case 126:
@@ -250,6 +319,9 @@ func (w *WSConn) readFrame() (bool, byte, []byte, error) {
 				payload[i] ^= mask[i%4]
 			}
 		}
+	}
+	if opcode == 0x8 && len(payload) == 1 {
+		return false, 0, nil, errors.New("cdp/ws: invalid 1-byte close frame payload")
 	}
 	return fin, opcode, payload, nil
 }

@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +15,11 @@ const (
 	DefaultTimeout        = 30 * time.Second
 	DefaultMaxOutputBytes = 4096
 	DefaultMaxOutputLines = 100
+
+	// Per-stream capture bounds (head + tail each) so a runaway command such
+	// as `yes` cannot exhaust memory before its timeout fires.
+	captureSideBytes     = 1 << 20  // truncated mode: 1 MiB head + 1 MiB tail
+	fullCaptureSideBytes = 32 << 20 // full_output: 32 MiB head + 32 MiB tail
 )
 
 // Request describes a command or shell execution request.
@@ -56,7 +60,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	var cmd *exec.Cmd
 	if req.Shell {
-		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", req.Command)
+		// Args are appended to the script rather than silently dropped
+		// (sh -c would otherwise bind them to $0, $1, ...).
+		script := req.Command
+		if len(req.Args) > 0 {
+			script += " " + strings.Join(req.Args, " ")
+		}
+		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", script)
 	} else {
 		cmd = exec.CommandContext(runCtx, req.Command, req.Args...)
 	}
@@ -77,33 +87,47 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 	cmd.WaitDelay = 500 * time.Millisecond
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxOutputBytes
+	}
+	maxLines := req.MaxLines
+	if maxLines <= 0 {
+		maxLines = DefaultMaxOutputLines
+	}
+	side := max(captureSideBytes, maxBytes)
+	if req.FullOutput {
+		side = fullCaptureSideBytes
+	}
+	stdout := &capBuffer{limit: side}
+	stderr := &capBuffer{limit: side}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start)
 
-	outStr := stdout.String()
-	errStr := stderr.String()
-	if !req.FullOutput {
-		maxBytes := req.MaxBytes
-		if maxBytes <= 0 {
-			maxBytes = DefaultMaxOutputBytes
-		}
-		maxLines := req.MaxLines
-		if maxLines <= 0 {
-			maxLines = DefaultMaxOutputLines
-		}
-		outStr = TruncateHeadTail(outStr, maxBytes, maxLines)
-		errStr = TruncateHeadTail(errStr, maxBytes, maxLines)
+	var outStr, errStr string
+	if req.FullOutput {
+		outStr, errStr = stdout.String(), stderr.String()
+	} else {
+		outStr = stdout.truncated(maxBytes, maxLines)
+		errStr = stderr.truncated(maxBytes, maxLines)
 	}
 
 	res := Result{
 		Stdout:     outStr,
 		Stderr:     errStr,
 		DurationMs: elapsed.Milliseconds(),
+	}
+
+	// The command itself exited successfully, but a background child it
+	// spawned (e.g. `app &`) still holds stdout/stderr open. That is a normal
+	// way to launch GUI apps, not a failure: report the command's own status.
+	if errors.Is(err, exec.ErrWaitDelay) && runCtx.Err() == nil && cmd.ProcessState != nil {
+		res.ExitCode = cmd.ProcessState.ExitCode()
+		return res, nil
 	}
 
 	if err != nil {
@@ -169,4 +193,103 @@ func TruncateHeadTail(s string, maxBytes, maxLines int) string {
 		s = fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", s[:headEnd], omitted, s[tailStart:])
 	}
 	return s
+}
+
+// capBuffer is an io.Writer that keeps at most limit bytes from the start of a
+// stream plus (roughly) the last limit bytes, counting what it drops in between.
+type capBuffer struct {
+	limit   int
+	head    []byte
+	tail    []byte
+	dropped int64
+}
+
+func (b *capBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := b.limit - len(b.head); room > 0 {
+		k := min(room, len(p))
+		b.head = append(b.head, p[:k]...)
+		p = p[k:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	if len(p) >= b.limit {
+		b.dropped += int64(len(b.tail) + len(p) - b.limit)
+		b.tail = append(b.tail[:0], p[len(p)-b.limit:]...)
+		return n, nil
+	}
+	b.tail = append(b.tail, p...)
+	if len(b.tail) > 2*b.limit {
+		drop := len(b.tail) - b.limit
+		b.dropped += int64(drop)
+		b.tail = append(b.tail[:0], b.tail[drop:]...)
+	}
+	return n, nil
+}
+
+// String returns everything kept, with a marker where bytes were dropped.
+func (b *capBuffer) String() string {
+	if b.dropped == 0 {
+		return string(b.head) + string(b.tail)
+	}
+	return fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", b.head, b.dropped, b.tail)
+}
+
+// truncated applies head+tail truncation with an accurate omitted-byte count,
+// even when the capture itself already dropped bytes.
+func (b *capBuffer) truncated(maxBytes, maxLines int) string {
+	if b.dropped == 0 {
+		return TruncateHeadTail(string(b.head)+string(b.tail), maxBytes, maxLines)
+	}
+	headLines := maxLines / 2
+	half := max(maxBytes/2, 1)
+	h := headPart(b.head, headLines, half)
+	t := tailPart(b.tail, maxLines-headLines, half)
+	total := int64(len(b.head)) + b.dropped + int64(len(b.tail))
+	omitted := total - int64(len(h)) - int64(len(t))
+	return fmt.Sprintf("%s\n... [truncated %d bytes]\n%s", h, omitted, t)
+}
+
+// headPart returns the first `lines` lines of p, capped to n bytes on a rune boundary.
+func headPart(p []byte, lines, n int) string {
+	if lines <= 0 {
+		return ""
+	}
+	cut, seen := len(p), 0
+	for i, c := range p {
+		if c == '\n' {
+			if seen++; seen == lines {
+				cut = i
+				break
+			}
+		}
+	}
+	if cut > n {
+		cut = n
+		for k := 0; k < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(p[cut]); k++ {
+			cut--
+		}
+	}
+	return string(p[:cut])
+}
+
+// tailPart returns the last `lines` lines of p, capped to n bytes on a rune boundary.
+func tailPart(p []byte, lines, n int) string {
+	start, seen := 0, 0
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '\n' {
+			if seen++; seen == lines {
+				start = i + 1
+				break
+			}
+		}
+	}
+	if len(p)-start > n {
+		start = len(p) - n
+		for k := 0; k < utf8.UTFMax-1 && start < len(p) && !utf8.RuneStart(p[start]); k++ {
+			start++
+		}
+	}
+	return string(p[start:])
 }

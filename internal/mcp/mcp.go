@@ -9,9 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -106,14 +104,10 @@ func NewServer() (*Server, error) {
 
 // NewServerWithPolicy creates an MCP server using the provided policy.Manager.
 func NewServerWithPolicy(pm *policy.Manager) *Server {
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = fmt.Sprintf("/run/user/%d", os.Getuid())
-	}
 	return &Server{
 		Policy:     pm,
 		CDPBaseURL: "http://127.0.0.1:9222",
-		TraySocket: filepath.Join(runtimeDir, "tether.sock"),
+		TraySocket: tray.DefaultSocketPath(),
 	}
 }
 
@@ -258,6 +252,9 @@ func (s *Server) callExec(ctx context.Context, rawArgs json.RawMessage) toolResu
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return errTool(err)
 	}
+	if strings.TrimSpace(args.Command) == "" {
+		return errTool(fmt.Errorf("exec: command is required"))
+	}
 	fullCmd := args.Command
 	if len(args.Args) > 0 {
 		fullCmd += " " + strings.Join(args.Args, " ")
@@ -348,6 +345,9 @@ func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) 
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return errTool(err)
+	}
+	if strings.TrimSpace(args.Dispatcher) == "" {
+		return errTool(fmt.Errorf("hypr_dispatch: dispatcher is required"))
 	}
 	if s.Policy != nil {
 		if err := s.Policy.CheckHypr("dispatch "+args.Dispatcher, true); err != nil {
@@ -477,6 +477,10 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 			}
 			if lane != "kbd" {
 				if cx, cy, err := hc.CursorPos(ctx); err == nil {
+					if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+						cx -= minX
+						cy -= minY
+					}
 					dev.SetCursorPos(cx, cy)
 				}
 			}
@@ -542,6 +546,20 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
 		return errTool(err)
+	}
+	switch name {
+	case "cdp_navigate":
+		if strings.TrimSpace(args.URL) == "" {
+			return errTool(fmt.Errorf("cdp_navigate: url is required"))
+		}
+	case "cdp_eval":
+		if strings.TrimSpace(args.Expression) == "" {
+			return errTool(fmt.Errorf("cdp_eval: expression is required"))
+		}
+	case "cdp_click":
+		if args.Selector == "" && (args.X == nil || args.Y == nil) {
+			return errTool(fmt.Errorf("cdp_click requires selector or both x and y"))
+		}
 	}
 
 	isMutation := name == "cdp_navigate" || name == "cdp_eval" || name == "cdp_click"
@@ -849,10 +867,13 @@ func (s *Server) callClipboard(ctx context.Context, name string, rawArgs json.Ra
 			MaxLines: cfg.MaxOutputLines,
 		})
 		if err != nil {
+			s.pushTrayAudit("clipboard", "get", false, err.Error())
 			return errTool(err)
 		}
 		if res.ExitCode != 0 {
-			return errTool(fmt.Errorf("wl-paste exit %d: %s", res.ExitCode, res.Stderr))
+			err := fmt.Errorf("wl-paste exit %d: %s", res.ExitCode, res.Stderr)
+			s.pushTrayAudit("clipboard", "get", false, err.Error())
+			return errTool(err)
 		}
 		s.pushTrayAudit("clipboard", "get", true, "")
 		return okTool(res.Stdout)
@@ -870,10 +891,14 @@ func (s *Server) callClipboard(ctx context.Context, name string, rawArgs json.Ra
 			return errTool(err)
 		}
 	}
-	cmd := exec.CommandContext(ctx, "wl-copy")
+	copyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(copyCtx, "wl-copy")
 	cmd.Stdin = strings.NewReader(args.Text)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return errTool(fmt.Errorf("wl-copy failed: %w (%s)", err, strings.TrimSpace(string(out))))
+		err = fmt.Errorf("wl-copy failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		s.pushTrayAudit("clipboard", "set", false, err.Error())
+		return errTool(err)
 	}
 	s.pushTrayAudit("clipboard", "set", true, "")
 	return okTool("ok")

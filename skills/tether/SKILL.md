@@ -26,7 +26,7 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 |---|---|---|
 | Shell | `exec` (`command`, `args`, `shell`, `dir`, `timeout_ms`, `full_output`) | `tether run [--shell] [--cwd dir] [--full-output] <cmd...>` |
 | Hyprland | `hypr_workspaces`, `hypr_clients`, `hypr_activewindow`, `hypr_monitors`, `hypr_dispatch` (`verbose`) | `tether hypr [--verbose] <workspaces\|clients\|activewindow\|monitors\|dispatch ...>` |
-| Screen | `screen_capture` (`active_window`, `region`, `format`, `quality`, `scale`, `output_path`) | `tether screen [--active-window] [--region "x,y wxh"] [--scale 0.5] [--output out.jpg]` |
+| Screen | `screen_capture` (`active_window`, `region`, `format`, `quality`, `scale`, `output_path`, `wait_change`, `change_timeout_ms`) | `tether screen [--active-window] [--region "x,y wxh"] [--scale 0.5] [--output out.jpg] [--wait-change]` |
 | A11y Tree | `a11y_tree` (`app`, `role`, `text`, `max_depth`, `max_items`) | `tether a11y [--app substr] [--role substr] [--text substr] [--max-depth 12] [--max-items 80]` |
 | Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_click_at`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--active-window] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
 | Clipboard | `clipboard_get`, `clipboard_set` | `wl-paste` / `wl-copy` |

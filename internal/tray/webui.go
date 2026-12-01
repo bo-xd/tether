@@ -9,9 +9,16 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"tether/internal/policy"
+)
+
+const (
+	webUIMaxBodyBytes = 1 << 20 // 1 MiB
+	webUICookieName   = "tether_ui"
 )
 
 // WebUI serves a local-only, token-authenticated settings and audit web interface.
@@ -45,13 +52,14 @@ func (w *WebUI) Start() error {
 	if err != nil {
 		return fmt.Errorf("webui: listen: %w", err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", w.withAuth(w.handleIndex))
-	mux.HandleFunc("/api/config", w.withAuth(w.handleConfig))
-	mux.HandleFunc("/api/reload", w.withAuth(w.handleReload))
-	mux.HandleFunc("/api/audit", w.withAuth(w.handleAudit))
-
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{
+		Handler:           w.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
 
 	w.mu.Lock()
 	w.ln = ln
@@ -93,20 +101,67 @@ func (w *WebUI) Token() string {
 // Handler returns the HTTP handler for testing without binding a port.
 func (w *WebUI) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", w.withAuth(w.handleIndex))
-	mux.HandleFunc("/api/config", w.withAuth(w.handleConfig))
-	mux.HandleFunc("/api/reload", w.withAuth(w.handleReload))
-	mux.HandleFunc("/api/audit", w.withAuth(w.handleAudit))
+	mux.HandleFunc("/", w.withRequestGuard(true, w.handleIndex))
+	mux.HandleFunc("/api/config", w.withRequestGuard(false, w.handleConfig))
+	mux.HandleFunc("/api/reload", w.withRequestGuard(false, w.handleReload))
+	mux.HandleFunc("/api/audit", w.withRequestGuard(false, w.handleAudit))
 	return mux
 }
 
-func (w *WebUI) withAuth(next http.HandlerFunc) http.HandlerFunc {
+func setSecurityHeaders(rw http.ResponseWriter) {
+	h := rw.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
+}
+
+func (w *WebUI) validToken(tok string) bool {
+	return len(tok) == len(w.token) && subtle.ConstantTimeCompare([]byte(tok), []byte(w.token)) == 1
+}
+
+// withRequestGuard enforces security headers, DNS-rebinding/Origin checks, and session token auth.
+// Cookie fallback is allowed only for safe GET/HEAD requests on the static HTML index shell so
+// browser refreshes continue to work after stripping ?token= from the address bar, while all
+// /api/* endpoints strictly require an explicit token header or query parameter.
+func (w *WebUI) withRequestGuard(allowSafeCookie bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(rw)
+
+		w.mu.Lock()
+		boundAddr := ""
+		if w.ln != nil {
+			boundAddr = w.ln.Addr().String()
+		}
+		w.mu.Unlock()
+
+		// Prevent DNS rebinding when serving on a real loopback listener.
+		if boundAddr != "" && r.Host != boundAddr {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusForbidden)
+			_, _ = rw.Write([]byte(`{"error":"invalid host"}`))
+			return
+		}
+
+		// Defense-in-depth against cross-origin state-changing requests.
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(http.StatusForbidden)
+			_, _ = rw.Write([]byte(`{"error":"invalid origin"}`))
+			return
+		}
+
 		tok := r.Header.Get("X-Session-Token")
 		if tok == "" {
 			tok = r.URL.Query().Get("token")
 		}
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(w.token)) != 1 {
+		if tok == "" && allowSafeCookie && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			if c, err := r.Cookie(webUICookieName); err == nil {
+				tok = c.Value
+			}
+		}
+		if !w.validToken(tok) {
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(http.StatusUnauthorized)
 			_, _ = rw.Write([]byte(`{"error":"unauthorized"}`))
@@ -121,6 +176,19 @@ func (w *WebUI) handleIndex(rw http.ResponseWriter, r *http.Request) {
 		http.NotFound(rw, r)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if qtok := r.URL.Query().Get("token"); w.validToken(qtok) {
+		http.SetCookie(rw, &http.Cookie{
+			Name:     webUICookieName,
+			Value:    w.token,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = rw.Write([]byte(webUIHTML))
 }
@@ -131,8 +199,10 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		_ = json.NewEncoder(rw).Encode(w.mgr.Config())
 	case http.MethodPost:
+		r.Body = http.MaxBytesReader(rw, r.Body, webUIMaxBodyBytes)
 		var incoming policy.Config
-		if err := json.NewDecoder(r.Body).Decode(&incoming); err != nil {
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&incoming); err != nil {
 			rw.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
 			return
@@ -147,12 +217,16 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 			c.AllowScreen = incoming.AllowScreen
 			c.AllowConcurrent = incoming.AllowConcurrent
 			c.InputSpeed = incoming.InputSpeed
-			c.ExecDenyPatterns = incoming.ExecDenyPatterns
-			c.PathDenyPatterns = incoming.PathDenyPatterns
-			c.WindowDenyPatterns = incoming.WindowDenyPatterns
-			c.CDPDenyPatterns = incoming.CDPDenyPatterns
+			c.ExecDenyPatterns = cleanPatterns(incoming.ExecDenyPatterns)
+			c.PathDenyPatterns = cleanPatterns(incoming.PathDenyPatterns)
+			c.WindowDenyPatterns = cleanPatterns(incoming.WindowDenyPatterns)
+			c.CDPAllowDomains = cleanPatterns(incoming.CDPAllowDomains)
+			c.CDPDenyPatterns = cleanPatterns(incoming.CDPDenyPatterns)
 			c.MaxOutputBytes = incoming.MaxOutputBytes
 			c.MaxOutputLines = incoming.MaxOutputLines
+			if incoming.AuditCapacity > 0 {
+				c.AuditCapacity = incoming.AuditCapacity
+			}
 		})
 		if err != nil {
 			rw.WriteHeader(http.StatusInternalServerError)
@@ -166,6 +240,19 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 	default:
 		rw.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func cleanPatterns(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (w *WebUI) handleReload(rw http.ResponseWriter, r *http.Request) {
@@ -191,7 +278,11 @@ func (w *WebUI) handleAudit(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rw.Header().Set("Content-Type", "application/json")
-	entries := w.mgr.RecentAudit(100)
+	limit := w.mgr.Config().AuditCapacity
+	if limit <= 0 {
+		limit = 100
+	}
+	entries := w.mgr.RecentAudit(limit)
 	if entries == nil {
 		entries = []policy.AuditEntry{}
 	}
@@ -215,21 +306,32 @@ const webUIHTML = `<!DOCTYPE html>
     margin: 0; padding: 24px; font-family: system-ui, -apple-system, sans-serif;
     background: var(--bg); color: var(--text); line-height: 1.5;
   }
-  .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 18px; }
+  .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 18px; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .title-group { display: flex; align-items: center; gap: 10px; }
   h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .badge {
+    font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: #12151d;
+  }
+  .badge.active { color: var(--accent); border-color: rgba(16,185,129,.4); }
+  .badge.ro { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .badge.paused { color: var(--danger); border-color: rgba(239,68,68,.4); }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
-  .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
   label.toggle {
     display: flex; align-items: center; gap: 8px; padding: 8px 10px;
     background: #12151d; border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
+    user-select: none;
   }
-  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
   textarea, input[type=number] {
     width: 100%; background: #12151d; color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, monospace; font-size: 12px;
   }
-  textarea { min-height: 96px; resize: vertical; }
+  textarea { min-height: 92px; resize: vertical; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .field-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .actions { display: flex; gap: 10px; align-items: center; }
   button {
@@ -237,25 +339,32 @@ const webUIHTML = `<!DOCTYPE html>
     padding: 8px 16px; font-weight: 600; cursor: pointer;
   }
   button.secondary { background: #262b38; color: var(--text); }
-  .status { font-size: 13px; color: var(--muted); }
+  .status { font-size: 13px; color: var(--muted); min-height: 20px; }
+  .status.err { color: var(--danger); }
+  .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  td.action-col { word-break: break-word; max-width: 380px; }
   th { color: var(--muted); font-weight: 600; }
-  .ok { color: var(--accent); } .deny { color: var(--danger); }
+  .ok { color: var(--accent); font-weight: 600; } .deny { color: var(--danger); font-weight: 600; }
+  .empty { color: var(--muted); text-align: center; padding: 14px; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div style="display:flex;justify-content:space-between;align-items:center">
-    <h1>tether Policy &amp; Audit</h1>
+<main class="wrap">
+  <div class="topbar">
+    <div class="title-group">
+      <h1>tether Policy &amp; Audit</h1>
+      <span id="mode_badge" class="badge active">Active</span>
+    </div>
     <div class="actions">
-      <button class="secondary" onclick="reloadCfg()">Reload Disk</button>
-      <button onclick="saveCfg()">Save</button>
+      <button type="button" class="secondary" id="btn_reload">Reload Disk</button>
+      <button type="button" id="btn_save">Save</button>
     </div>
   </div>
-  <div id="msg" class="status"></div>
+  <div id="msg" class="status" role="status" aria-live="polite"></div>
 
-  <div class="card">
+  <section class="card">
     <h2>Permissions &amp; Mode</h2>
     <div class="toggles">
       <label class="toggle"><input type="checkbox" id="paused"> Paused</label>
@@ -267,61 +376,99 @@ const webUIHTML = `<!DOCTYPE html>
       <label class="toggle"><input type="checkbox" id="allow_screen"> Allow Screen Capture</label>
       <label class="toggle"><input type="checkbox" id="allow_concurrent"> Allow Concurrent Workers</label>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
-    <h2>Exclusion Patterns (one per line)</h2>
+  <section class="card">
+    <h2>Domain &amp; Pattern Rules (one per line)</h2>
     <div class="grid2">
-      <div><span class="field-label">Exec Deny Patterns</span><textarea id="exec_deny_patterns"></textarea></div>
-      <div><span class="field-label">Path Deny Patterns</span><textarea id="path_deny_patterns"></textarea></div>
-      <div><span class="field-label">Window Deny Patterns</span><textarea id="window_deny_patterns"></textarea></div>
-      <div><span class="field-label">CDP Deny Patterns</span><textarea id="cdp_deny_patterns"></textarea></div>
+      <div><label class="field-label" for="exec_deny_patterns">Exec Deny Patterns</label><textarea id="exec_deny_patterns"></textarea></div>
+      <div><label class="field-label" for="path_deny_patterns">Path Deny Patterns</label><textarea id="path_deny_patterns"></textarea></div>
+      <div><label class="field-label" for="window_deny_patterns">Window Deny Patterns</label><textarea id="window_deny_patterns"></textarea></div>
+      <div><label class="field-label" for="cdp_deny_patterns">CDP Deny Patterns</label><textarea id="cdp_deny_patterns"></textarea></div>
+      <div><label class="field-label" for="cdp_allow_domains">CDP Allow Domains (empty = allow all)</label><textarea id="cdp_allow_domains"></textarea></div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
-    <h2>Output &amp; Input Limits</h2>
+  <section class="card">
+    <h2>Output, Input &amp; Audit Limits</h2>
     <div class="grid2">
-      <div><span class="field-label">Max Output Bytes</span><input type="number" id="max_output_bytes" min="128"></div>
-      <div><span class="field-label">Max Output Lines</span><input type="number" id="max_output_lines" min="10"></div>
-      <div><span class="field-label">Input Speed Multiplier (0.25 - 10.0)</span><input type="number" id="input_speed" min="0.25" max="10" step="0.25"></div>
+      <div><label class="field-label" for="max_output_bytes">Max Output Bytes</label><input type="number" id="max_output_bytes" min="128"></div>
+      <div><label class="field-label" for="max_output_lines">Max Output Lines</label><input type="number" id="max_output_lines" min="10"></div>
+      <div><label class="field-label" for="input_speed">Input Speed Multiplier (0.25 - 10.0)</label><input type="number" id="input_speed" min="0.25" max="10" step="0.25"></div>
+      <div><label class="field-label" for="audit_capacity">Audit Ring Capacity</label><input type="number" id="audit_capacity" min="10"></div>
     </div>
-  </div>
+  </section>
 
-  <div class="card">
+  <section class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
       <h2 style="margin:0">Recent Audit Log</h2>
-      <button class="secondary" onclick="loadAudit()">Refresh</button>
+      <button type="button" class="secondary" id="btn_refresh_audit">Refresh</button>
     </div>
-    <table>
-      <thead><tr><th>Time</th><th>Tool</th><th>Action</th><th>Decision</th><th>Reason</th></tr></thead>
-      <tbody id="audit_body"></tbody>
-    </table>
-  </div>
-</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Time</th><th scope="col">Tool</th><th scope="col">Action</th><th scope="col">Decision</th><th scope="col">Reason</th></tr></thead>
+        <tbody id="audit_body"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
 
 <script>
-const tok = new URLSearchParams(location.search).get('token') || '';
+const urlParams = new URLSearchParams(location.search);
+let tok = urlParams.get('token') || '';
+if (tok) {
+  try {
+    sessionStorage.setItem('tether_token', tok);
+    history.replaceState(null, '', location.pathname);
+  } catch (_) {}
+} else {
+  try { tok = sessionStorage.getItem('tether_token') || ''; } catch (_) {}
+}
 const hdrs = {'X-Session-Token': tok, 'Content-Type': 'application/json'};
 const lines = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
-const setLines = (id, arr) => document.getElementById(id).value = (arr || []).join('\n');
+const setLines = (id, arr) => { document.getElementById(id).value = (arr || []).join('\n'); };
+
+function setStatus(text, isErr) {
+  const el = document.getElementById('msg');
+  el.textContent = text;
+  el.className = isErr ? 'status err' : 'status';
+}
+
+function updateBadge(paused, ro) {
+  const b = document.getElementById('mode_badge');
+  if (paused) { b.textContent = 'Paused'; b.className = 'badge paused'; }
+  else if (ro) { b.textContent = 'Read-Only'; b.className = 'badge ro'; }
+  else { b.textContent = 'Full Control'; b.className = 'badge active'; }
+}
 
 function applyCfg(c) {
   ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen','allow_concurrent'].forEach(k => {
     document.getElementById(k).checked = !!c[k];
   });
+  updateBadge(!!c.paused, !!c.read_only);
   setLines('exec_deny_patterns', c.exec_deny_patterns);
   setLines('path_deny_patterns', c.path_deny_patterns);
   setLines('window_deny_patterns', c.window_deny_patterns);
   setLines('cdp_deny_patterns', c.cdp_deny_patterns);
+  setLines('cdp_allow_domains', c.cdp_allow_domains);
   document.getElementById('max_output_bytes').value = c.max_output_bytes || 4096;
   document.getElementById('max_output_lines').value = c.max_output_lines || 100;
   document.getElementById('input_speed').value = c.input_speed || 1.0;
+  document.getElementById('audit_capacity').value = c.audit_capacity || 100;
+}
+
+async function readErr(r, fallback) {
+  try {
+    const j = await r.json();
+    if (j && j.error) return fallback + ': ' + j.error;
+  } catch (_) {}
+  return fallback;
 }
 
 async function loadCfg() {
   const r = await fetch('/api/config', {headers: hdrs});
   if (r.ok) applyCfg(await r.json());
+  else setStatus(await readErr(r, 'Failed to load config'), true);
 }
 
 async function saveCfg() {
@@ -338,21 +485,21 @@ async function saveCfg() {
     path_deny_patterns: lines('path_deny_patterns'),
     window_deny_patterns: lines('window_deny_patterns'),
     cdp_deny_patterns: lines('cdp_deny_patterns'),
+    cdp_allow_domains: lines('cdp_allow_domains'),
     max_output_bytes: parseInt(document.getElementById('max_output_bytes').value, 10) || 4096,
     max_output_lines: parseInt(document.getElementById('max_output_lines').value, 10) || 100,
-    input_speed: parseFloat(document.getElementById('input_speed').value) || 1.0
+    input_speed: parseFloat(document.getElementById('input_speed').value) || 1.0,
+    audit_capacity: parseInt(document.getElementById('audit_capacity').value, 10) || 100
   };
   const r = await fetch('/api/config', {method: 'POST', headers: hdrs, body: JSON.stringify(body)});
-  const msg = document.getElementById('msg');
-  if (r.ok) { applyCfg(await r.json()); msg.textContent = 'Saved.'; }
-  else { msg.textContent = 'Save failed.'; }
+  if (r.ok) { applyCfg(await r.json()); setStatus('Saved.', false); }
+  else setStatus(await readErr(r, 'Save failed'), true);
 }
 
 async function reloadCfg() {
   const r = await fetch('/api/reload', {method: 'POST', headers: hdrs});
-  const msg = document.getElementById('msg');
-  if (r.ok) { applyCfg(await r.json()); msg.textContent = 'Reloaded from disk.'; }
-  else { msg.textContent = 'Reload failed.'; }
+  if (r.ok) { applyCfg(await r.json()); setStatus('Reloaded from disk.', false); }
+  else setStatus(await readErr(r, 'Reload failed'), true);
 }
 
 async function loadAudit() {
@@ -360,20 +507,39 @@ async function loadAudit() {
   if (!r.ok) return;
   const rows = (await r.json()).slice().reverse();
   const tb = document.getElementById('audit_body');
-  tb.innerHTML = '';
+  tb.replaceChildren();
+  if (rows.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.className = 'empty';
+    td.textContent = 'No audit events recorded yet.';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
+  }
   for (const e of rows) {
     const tr = document.createElement('tr');
-    const t = e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '';
-    tr.innerHTML = '<td>' + t + '</td><td>' + esc(e.tool) + '</td><td>' + esc(e.action) +
-      '</td><td class="' + (e.allowed ? 'ok' : 'deny') + '">' + (e.allowed ? 'ALLOW' : 'DENY') +
-      '</td><td>' + esc(e.reason || '') + '</td>';
+    const addCell = (text, cls) => {
+      const td = document.createElement('td');
+      if (cls) td.className = cls;
+      td.textContent = text;
+      tr.appendChild(td);
+    };
+    addCell(e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '');
+    addCell(e.tool || '');
+    addCell(e.action || '', 'action-col');
+    addCell(e.allowed ? 'ALLOW' : 'DENY', e.allowed ? 'ok' : 'deny');
+    addCell(e.reason || '');
     tb.appendChild(tr);
   }
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-}
+document.getElementById('btn_save').addEventListener('click', saveCfg);
+document.getElementById('btn_reload').addEventListener('click', reloadCfg);
+document.getElementById('btn_refresh_audit').addEventListener('click', loadAudit);
+document.getElementById('paused').addEventListener('change', () => updateBadge(document.getElementById('paused').checked, document.getElementById('read_only').checked));
+document.getElementById('read_only').addEventListener('change', () => updateBadge(document.getElementById('paused').checked, document.getElementById('read_only').checked));
 
 loadCfg();
 loadAudit();

@@ -2,6 +2,7 @@ package tray
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"tether/internal/hypr"
@@ -61,7 +64,12 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 		webUI          *WebUI
 	)
 
+	// syncMu keeps concurrent callers (tray clicks, WebUI, socket, ticker) from
+	// applying an older config snapshot after a newer one.
+	var syncMu sync.Mutex
 	syncTray := func() {
+		syncMu.Lock()
+		defer syncMu.Unlock()
 		cfg := mgr.Config()
 		mu.RLock()
 		lt := lastTool
@@ -174,22 +182,21 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 	}
 	defer ctrl.Close()
 
-	// Periodically refresh config mtime and "Last: <tool> (<age> ago)" readout.
+	// Periodically refresh config mtime (and SIGHUP reloads) and "Last: <tool> (<age>)" readout.
+	// UpdateState only emits D-Bus signals when visible fields actually change.
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	dbusClosed := sni.Closed()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-dbusClosed:
+			return errors.New("tray: dbus session connection closed")
 		case <-ticker.C:
-			changed, _ := mgr.ReloadIfChanged()
-			mu.RLock()
-			hasAction := !lastActionTime.IsZero()
-			mu.RUnlock()
-			if changed || hasAction {
-				syncTray()
-			}
+			_, _ = mgr.ReloadIfChanged()
+			syncTray()
 		}
 	}
 }
@@ -198,16 +205,16 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 
 // InputRequest describes a virtual input action forwarded over tether.sock.
 type InputRequest struct {
-	Kind    string `json:"kind"` // "type", "key", "move", "move-abs", "click", "click-at", "scroll"
-	Text    string `json:"text,omitempty"`
-	DelayMs *int   `json:"delay_ms,omitempty"`
-	Combo   string `json:"combo,omitempty"`
-	DX      int32  `json:"dx,omitempty"`
-	DY      int32  `json:"dy,omitempty"`
-	X       int32  `json:"x,omitempty"`
-	Y       int32  `json:"y,omitempty"`
-	ScreenW int32  `json:"screen_w,omitempty"`
-	ScreenH int32  `json:"screen_h,omitempty"`
+	Kind         string                `json:"kind"` // "type", "key", "move", "move-abs", "click", "click-at", "scroll"
+	Text         string                `json:"text,omitempty"`
+	DelayMs      *int                  `json:"delay_ms,omitempty"`
+	Combo        string                `json:"combo,omitempty"`
+	DX           int32                 `json:"dx,omitempty"`
+	DY           int32                 `json:"dy,omitempty"`
+	X            int32                 `json:"x,omitempty"`
+	Y            int32                 `json:"y,omitempty"`
+	ScreenW      int32                 `json:"screen_w,omitempty"`
+	ScreenH      int32                 `json:"screen_h,omitempty"`
 	Button       string                `json:"button,omitempty"`
 	Delta        int32                 `json:"delta,omitempty"`
 	Steps        []uinput.SequenceStep `json:"steps,omitempty"`
@@ -244,10 +251,20 @@ type ControlServer struct {
 
 	kbdMu  sync.Mutex
 	ptrMu  sync.Mutex
-	closed bool
+	closed atomic.Bool
 	kbdDev *uinput.Device
 	ptrDev *uinput.Device
+
+	closeOnce sync.Once
+	connMu    sync.Mutex
+	conns     map[net.Conn]struct{}
 }
+
+const (
+	// controlIdleTimeout drops control connections that stay silent between requests.
+	controlIdleTimeout  = 10 * time.Minute
+	controlWriteTimeout = 10 * time.Second
+)
 
 // InputLane classifies an input request into "kbd", "ptr", or "both" so
 // keyboard typing and pointer movement can run concurrently when allowed.
@@ -267,8 +284,21 @@ func StartControlServer(path string, mgr *policy.Manager, onAudit func(tool stri
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("control socket mkdir: %w", err)
 	}
-	_ = os.Remove(path)
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("control socket path %s exists and is not a socket", path)
+		}
+		// Refuse to hijack a live daemon's socket; only reclaim stale ones.
+		if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("control socket %s is already in use (is another tether tray running?)", path)
+		}
+		_ = os.Remove(path)
+	}
+	// Create the socket 0600 from the start instead of chmod-ing after the fact.
+	oldMask := syscall.Umask(0o177)
 	ln, err := net.Listen("unix", path)
+	syscall.Umask(oldMask)
 	if err != nil {
 		return nil, fmt.Errorf("control socket listen %s: %w", path, err)
 	}
@@ -280,19 +310,30 @@ func StartControlServer(path string, mgr *policy.Manager, onAudit func(tool stri
 		mgr:      mgr,
 		onAudit:  onAudit,
 		onReload: onReload,
+		conns:    make(map[net.Conn]struct{}),
 	}
 	go cs.serve()
 	return cs, nil
 }
 
-// Close closes the socket listener, removes the socket file, and closes any persistent uinput device.
+// Close closes the socket listener and any open connections, removes the socket
+// file, aborts in-flight input actions, and closes persistent uinput devices.
+// It is safe to call more than once.
 func (cs *ControlServer) Close() error {
-	err := cs.ln.Close()
-	_ = os.Remove(cs.path)
+	var err error
+	cs.closeOnce.Do(func() {
+		cs.closed.Store(true) // in-flight input actions poll this via AbortCheck
+		err = cs.ln.Close()
+		_ = os.Remove(cs.path)
+		cs.connMu.Lock()
+		for c := range cs.conns {
+			_ = c.Close()
+		}
+		cs.connMu.Unlock()
+	})
 
 	cs.kbdMu.Lock()
 	cs.ptrMu.Lock()
-	cs.closed = true
 	if cs.kbdDev != nil {
 		_ = cs.kbdDev.Close()
 		cs.kbdDev = nil
@@ -307,38 +348,93 @@ func (cs *ControlServer) Close() error {
 }
 
 func (cs *ControlServer) serve() {
+	var delay time.Duration
 	for {
 		conn, err := cs.ln.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || cs.closed.Load() {
 				return
 			}
+			// Transient failure (e.g. EMFILE): back off instead of spinning.
+			if delay == 0 {
+				delay = 5 * time.Millisecond
+			} else if delay *= 2; delay > time.Second {
+				delay = time.Second
+			}
+			time.Sleep(delay)
 			continue
 		}
+		delay = 0
 		go cs.handleConn(conn)
 	}
 }
 
+func (cs *ControlServer) track(conn net.Conn) bool {
+	cs.connMu.Lock()
+	defer cs.connMu.Unlock()
+	if cs.closed.Load() {
+		return false
+	}
+	cs.conns[conn] = struct{}{}
+	return true
+}
+
+func (cs *ControlServer) untrack(conn net.Conn) {
+	cs.connMu.Lock()
+	delete(cs.conns, conn)
+	cs.connMu.Unlock()
+}
+
 func (cs *ControlServer) handleConn(conn net.Conn) {
 	defer conn.Close()
+	if !cs.track(conn) {
+		return
+	}
+	defer cs.untrack(conn)
+
+	reply := func(resp ControlResponse) bool {
+		out, _ := json.Marshal(resp)
+		out = append(out, '\n')
+		_ = conn.SetWriteDeadline(time.Now().Add(controlWriteTimeout))
+		_, err := conn.Write(out)
+		return err == nil
+	}
+
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(controlIdleTimeout))
+		if !scanner.Scan() {
+			break
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue
 		}
 		var req ControlRequest
 		var resp ControlResponse
 		if err := json.Unmarshal(line, &req); err != nil {
-			resp = ControlResponse{OK: false, Error: err.Error()}
+			resp = ControlResponse{OK: false, Error: "invalid request: " + err.Error()}
 		} else {
-			resp = cs.dispatch(req)
+			resp = cs.safeDispatch(req)
 		}
-		out, _ := json.Marshal(resp)
-		out = append(out, '\n')
-		_, _ = conn.Write(out)
+		if !reply(resp) {
+			return
+		}
 	}
+	if errors.Is(scanner.Err(), bufio.ErrTooLong) {
+		reply(ControlResponse{OK: false, Error: "request too large (max 256 KiB per line)"})
+	}
+}
+
+// safeDispatch keeps a panic in one request from crashing the whole daemon.
+func (cs *ControlServer) safeDispatch(req ControlRequest) (resp ControlResponse) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = ControlResponse{OK: false, Error: fmt.Sprintf("internal error: %v", r)}
+		}
+	}()
+	return cs.dispatch(req)
 }
 
 func (cs *ControlServer) dispatch(req ControlRequest) ControlResponse {
@@ -458,7 +554,7 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 		devName = "tether-tray-ptr"
 	}
 
-	if cs.closed {
+	if cs.closed.Load() {
 		return ControlResponse{OK: false, Error: "control server closed"}
 	}
 
@@ -477,18 +573,24 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 	}
 	dev := *devPtr
 	dev.Speed = inputSpeed
-	if cs.mgr != nil && !req.DryRun {
-		kind := req.Kind
-		dev.AbortCheck = func() error {
+	kind, checkPolicy := req.Kind, cs.mgr != nil && !req.DryRun
+	dev.AbortCheck = func() error {
+		if cs.closed.Load() {
+			return errors.New("control server closed")
+		}
+		if checkPolicy {
 			return cs.mgr.CheckUinput(kind)
 		}
-	} else {
-		dev.AbortCheck = nil
+		return nil
 	}
 
 	if !req.DryRun && lane != "kbd" {
 		if hc, err := hypr.NewClient(); err == nil {
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
+				if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+					cx -= minX
+					cy -= minY
+				}
 				dev.SetCursorPos(cx, cy)
 			}
 		}
@@ -499,13 +601,52 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 		return ControlResponse{OK: false, Error: err.Error()}
 	}
 
-	if err := ExecuteInput(dev, *req); err != nil {
+	if err := cs.executeInputWithPolicy(dev, *req); err != nil {
 		cs.recordInputAudit(req.Kind, false, err.Error())
 		return ControlResponse{OK: false, Error: err.Error()}
 	}
 
 	cs.recordInputAudit(req.Kind, true, "")
 	return ControlResponse{OK: true}
+}
+
+func (cs *ControlServer) executeInputWithPolicy(dev *uinput.Device, req InputRequest) error {
+	if req.Kind != "sequence" || req.DryRun || cs.mgr == nil {
+		return ExecuteInput(dev, req)
+	}
+	prevSpeed := dev.Speed
+	if req.Speed > 0 {
+		dev.Speed = req.Speed
+	}
+	defer func() { dev.Speed = prevSpeed }()
+
+	hc, hcErr := hypr.NewClient()
+	if hcErr != nil && req.ExpectWindow != "" {
+		return hcErr
+	}
+	return dev.ExecuteSequenceWithGuard(req.Steps, func(_ int, _ uinput.SequenceStep) error {
+		if err := dev.AbortCheck(); err != nil {
+			return err
+		}
+		if hc == nil {
+			return nil
+		}
+		gctx, gcancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer gcancel()
+		if raw, err := hc.ActiveWindow(gctx); err == nil {
+			var win struct {
+				Class string `json:"class"`
+				Title string `json:"title"`
+			}
+			if json.Unmarshal(raw, &win) == nil && cs.mgr.IsWindowDenied(win.Class, win.Title) {
+				return fmt.Errorf("policy denied: active window %q is restricted", win.Class)
+			}
+		}
+		if req.ExpectWindow != "" {
+			return hc.CheckActiveWindowMatches(gctx, req.ExpectWindow)
+		}
+		return nil
+	})
 }
 
 // ResolveInputOffsets applies active-window origin offsets and auto-resolves
@@ -548,6 +689,7 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 			return err
 		}
 	}
+	reqUsesDesktop := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ActiveWindow || req.ScreenW <= 0 || req.ScreenH <= 0)
 	if req.Kind == "move-abs" || req.Kind == "click-at" {
 		if req.ActiveWindow {
 			req.X += ox
@@ -562,7 +704,7 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 				req.ScreenH = bh
 			}
 		}
-		if needBounds {
+		if reqUsesDesktop {
 			req.X -= minX
 			req.Y -= minY
 		}
@@ -573,6 +715,7 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		if act != "move_abs" && act != "click_at" {
 			continue
 		}
+		stepUsesDesktop := req.ActiveWindow || s.ActiveWindow || s.ScreenW <= 0 || s.ScreenH <= 0
 		if req.ActiveWindow || s.ActiveWindow {
 			s.X += ox
 			s.Y += oy
@@ -586,7 +729,7 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 				s.ScreenH = bh
 			}
 		}
-		if needBounds {
+		if stepUsesDesktop {
 			s.X -= minX
 			s.Y -= minY
 		}
@@ -654,7 +797,8 @@ func inputForwardTimeout(req InputRequest) time.Duration {
 		if s.SleepMs > 0 {
 			est += time.Duration(s.SleepMs) * time.Millisecond
 		}
-		if s.Action == "move_abs" || s.Action == "click_at" || s.Action == "move" {
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		if act == "move_abs" || act == "click_at" || act == "move" {
 			est += time.Second
 		}
 	}
@@ -680,12 +824,21 @@ func ForwardInput(ctx context.Context, sockPath string, req InputRequest) (bool,
 	if sockPath == "" {
 		sockPath = DefaultSocketPath()
 	}
+	// Never hand keystrokes to a socket another user planted at a predictable path.
+	if fi, err := os.Stat(sockPath); err != nil {
+		return false, nil
+	} else if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return false, nil
+	}
 	dialer := net.Dialer{Timeout: 2 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		return false, nil
 	}
 	defer conn.Close()
+	// Honor cancellation even when ctx carries no deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -702,13 +855,13 @@ func ForwardInput(ctx context.Context, sockPath string, req InputRequest) (bool,
 	}
 	payload = append(payload, '\n')
 	if _, err := conn.Write(payload); err != nil {
-		return true, err
+		return true, ctxErrOr(ctx, err)
 	}
 
 	reader := bufio.NewReader(conn)
 	line, err := reader.ReadBytes('\n')
 	if err != nil {
-		return true, err
+		return true, ctxErrOr(ctx, err)
 	}
 	var resp ControlResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
@@ -718,4 +871,11 @@ func ForwardInput(ctx context.Context, sockPath string, req InputRequest) (bool,
 		return true, errors.New(resp.Error)
 	}
 	return true, nil
+}
+
+func ctxErrOr(ctx context.Context, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return err
 }

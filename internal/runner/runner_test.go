@@ -167,3 +167,57 @@ func TestRunEmptyCommand(t *testing.T) {
 		t.Fatalf("expected ExitCode -1, got %d", res.ExitCode)
 	}
 }
+
+func TestRunShellWithArgs(t *testing.T) {
+	res, err := Run(context.Background(), Request{
+		Command: "echo",
+		Args:    []string{"hello_shell_args"},
+		Shell:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.TrimSpace(res.Stdout) != "hello_shell_args" {
+		t.Fatalf("expected hello_shell_args, got %q", res.Stdout)
+	}
+}
+
+func TestRunBackgroundChildWaitDelay(t *testing.T) {
+	// A command that spawns a background child holding stdout open should
+	// return exit code 0 without error once WaitDelay expires.
+	res, err := Run(context.Background(), Request{
+		Command: "sleep 2 & echo bg_ok",
+		Shell:   true,
+		Timeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("expected nil error on ErrWaitDelay with exit 0, got %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected ExitCode 0, got %d", res.ExitCode)
+	}
+	if !strings.Contains(res.Stdout, "bg_ok") {
+		t.Fatalf("expected bg_ok in stdout, got %q", res.Stdout)
+	}
+}
+
+func TestCapBufferBoundedCapture(t *testing.T) {
+	b := &capBuffer{limit: 16}
+	for i := 0; i < 10; i++ {
+		_, _ = b.Write([]byte("0123456789\n"))
+	}
+	if b.dropped == 0 {
+		t.Fatal("expected dropped > 0")
+	}
+	full := b.String()
+	if !strings.Contains(full, "... [truncated ") {
+		t.Fatalf("expected truncation marker in String(), got %q", full)
+	}
+	trunc := b.truncated(12, 4)
+	if !strings.Contains(trunc, "... [truncated ") {
+		t.Fatalf("expected truncation marker in truncated(), got %q", trunc)
+	}
+	if !strings.HasPrefix(trunc, "01234") || !strings.HasSuffix(trunc, "56789\n") {
+		t.Fatalf("unexpected head/tail in truncated(): %q", trunc)
+	}
+}

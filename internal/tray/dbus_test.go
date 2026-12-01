@@ -1,7 +1,12 @@
 package tray
 
 import (
+	"bufio"
 	"bytes"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -272,5 +277,347 @@ func TestWireMalformedSignaturesAndTypeMismatchNoPanic(t *testing.T) {
 	}
 	if _, err := ReadMessage(bytes.NewReader(hdr)); err == nil {
 		t.Fatal("expected error for oversized dbus header fieldsLen")
+	}
+}
+
+func TestWireEdgeCasesAndDepthBounds(t *testing.T) {
+	// 1. Reject invalid signatures: empty struct, bare dict, container dict key.
+	for _, badSig := range []string{"()", "{sv}", "a{(ii)s}"} {
+		if _, err := splitSignature(badSig); err == nil {
+			t.Fatalf("expected splitSignature(%q) to fail", badSig)
+		}
+	}
+
+	// 2. Reject embedded NUL in strings and invalid ObjectPaths on marshal.
+	if _, err := MarshalBody("s", "bad\x00str"); err == nil {
+		t.Fatal("expected error marshaling string with NUL byte")
+	}
+	for _, badPath := range []ObjectPath{"", "relative/path", "/trailing/", "/double//slash", "/bad-char"} {
+		if _, err := MarshalBody("o", badPath); err == nil {
+			t.Fatalf("expected error marshaling invalid ObjectPath %q", badPath)
+		}
+	}
+
+	// 3. Reject missing NUL terminator on unmarshal.
+	noNulStr := []byte{2, 0, 0, 0, 'h', 'i', 'X'}
+	var s string
+	if err := UnmarshalBody("s", noNulStr, &s); err == nil {
+		t.Fatal("expected error when string lacks NUL terminator")
+	}
+
+	// 4. Deeply nested variants exceeding maxWireDepth must return an error without stack overflow.
+	var deep []byte
+	for i := 0; i < maxWireDepth+8; i++ {
+		deep = append(deep, 1, 'v', 0)
+	}
+	deep = append(deep, 1, 'y', 0, 0x2a)
+	var v Variant
+	if err := UnmarshalBody("v", deep, &v); err == nil {
+		t.Fatal("expected error for variant nested beyond maxWireDepth")
+	}
+
+	// 5. Named byte slice type must unmarshal cleanly without reflect.Value.SetBytes panic.
+	type customByte byte
+	rawBytes, err := MarshalBody("ay", []byte{1, 2, 3, 4})
+	if err != nil {
+		t.Fatalf("MarshalBody ay: %v", err)
+	}
+	var customSlice []customByte
+	if err := UnmarshalBody("ay", rawBytes, &customSlice); err != nil {
+		t.Fatalf("UnmarshalBody into []customByte: %v", err)
+	}
+	if len(customSlice) != 4 || customSlice[3] != 4 {
+		t.Fatalf("unexpected customSlice: %v", customSlice)
+	}
+
+	// 6. Variant containing non-string-keyed dict a{is} decodes cleanly via readAny.
+	intDict := map[int32]string{1: "one", 2: "two"}
+	vraw, err := MarshalBody("v", Variant{Sig: "a{is}", Value: intDict})
+	if err != nil {
+		t.Fatalf("MarshalBody Variant a{is}: %v", err)
+	}
+	var gotVar Variant
+	if err := UnmarshalBody("v", vraw, &gotVar); err != nil {
+		t.Fatalf("UnmarshalBody Variant a{is}: %v", err)
+	}
+	gotMap, ok := gotVar.Value.(map[any]any)
+	if !ok || gotMap[int32(1)] != "one" || gotMap[int32(2)] != "two" {
+		t.Fatalf("unexpected decoded generic dict: %#v", gotVar.Value)
+	}
+}
+
+func TestDBusConnAndSNIEndToEndWithMockBus(t *testing.T) {
+	clientSide, busSide := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientSide.Close()
+		_ = busSide.Close()
+	})
+
+	var (
+		watcherOnline atomic.Bool
+		regCount      atomic.Int32
+		signalsMu     sync.Mutex
+		signals       []*DBusMessage
+		replyWaiters  = make(map[uint32]chan *DBusMessage)
+		busWriteMu    sync.Mutex
+		busSerial     atomic.Uint32
+	)
+	busSerial.Store(100)
+
+	sendFromBus := func(m *DBusMessage) {
+		m.Serial = busSerial.Add(1)
+		raw, err := EncodeMessage(m)
+		if err != nil {
+			return
+		}
+		busWriteMu.Lock()
+		_, _ = busSide.Write(raw)
+		busWriteMu.Unlock()
+	}
+
+	callClient := func(path ObjectPath, iface, member, sig string, args ...any) *DBusMessage {
+		t.Helper()
+		body, err := MarshalBody(sig, args...)
+		if err != nil {
+			t.Fatalf("MarshalBody %s.%s: %v", iface, member, err)
+		}
+		replyCh := make(chan *DBusMessage, 1)
+		reqSerial := busSerial.Add(1)
+
+		signalsMu.Lock()
+		waiters := replyWaiters
+		waiters[reqSerial] = replyCh
+		signalsMu.Unlock()
+
+		raw, err := EncodeMessage(&DBusMessage{
+			Type:        MsgMethodCall,
+			Serial:      reqSerial,
+			Path:        path,
+			Interface:   iface,
+			Member:      member,
+			Sender:      ":1.99",
+			Destination: ":1.1",
+			Signature:   sig,
+			Body:        body,
+		})
+		if err != nil {
+			t.Fatalf("EncodeMessage: %v", err)
+		}
+		busWriteMu.Lock()
+		_, err = busSide.Write(raw)
+		busWriteMu.Unlock()
+		if err != nil {
+			t.Fatalf("busSide.Write: %v", err)
+		}
+
+		select {
+		case rep := <-replyCh:
+			return rep
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timeout waiting for client reply to %s.%s", iface, member)
+			return nil
+		}
+	}
+
+	// Mock session bus goroutine: SASL EXTERNAL + Hello/RequestName/AddMatch/Watcher.
+	go func() {
+		br := bufio.NewReader(busSide)
+		// Read NUL + AUTH EXTERNAL
+		_, _ = br.ReadByte()
+		_, _ = br.ReadString('\n')
+		_, _ = busSide.Write([]byte("OK 0123456789abcdef0123456789abcdef\r\n"))
+		// Read BEGIN
+		_, _ = br.ReadString('\n')
+
+		for {
+			msg, err := ReadMessage(br)
+			if err != nil {
+				return
+			}
+			switch msg.Type {
+			case MsgMethodCall:
+				switch {
+				case msg.Destination == "org.freedesktop.DBus" && msg.Member == "Hello":
+					b, _ := MarshalBody("s", ":1.1")
+					sendFromBus(&DBusMessage{Type: MsgMethodReturn, ReplySerial: msg.Serial, Destination: ":1.1", Signature: "s", Body: b})
+				case msg.Destination == "org.freedesktop.DBus" && msg.Member == "RequestName":
+					b, _ := MarshalBody("u", uint32(1))
+					sendFromBus(&DBusMessage{Type: MsgMethodReturn, ReplySerial: msg.Serial, Destination: ":1.1", Signature: "u", Body: b})
+				case msg.Destination == "org.freedesktop.DBus" && msg.Member == "AddMatch":
+					sendFromBus(&DBusMessage{Type: MsgMethodReturn, ReplySerial: msg.Serial, Destination: ":1.1"})
+				case msg.Destination == watcherDest && msg.Member == "RegisterStatusNotifierItem":
+					if !watcherOnline.Load() {
+						b, _ := MarshalBody("s", "watcher not running yet")
+						sendFromBus(&DBusMessage{
+							Type:        MsgError,
+							ErrorName:   "org.freedesktop.DBus.Error.ServiceUnknown",
+							ReplySerial: msg.Serial,
+							Destination: ":1.1",
+							Signature:   "s",
+							Body:        b,
+						})
+					} else {
+						regCount.Add(1)
+						sendFromBus(&DBusMessage{Type: MsgMethodReturn, ReplySerial: msg.Serial, Destination: ":1.1"})
+					}
+				}
+			case MsgMethodReturn, MsgError:
+				signalsMu.Lock()
+				ch, ok := replyWaiters[msg.ReplySerial]
+				if ok {
+					delete(replyWaiters, msg.ReplySerial)
+				}
+				signalsMu.Unlock()
+				if ok {
+					ch <- msg
+				}
+			case MsgSignal:
+				signalsMu.Lock()
+				signals = append(signals, msg)
+				signalsMu.Unlock()
+			}
+		}
+	}()
+
+	conn, err := DialConn(clientSide)
+	if err != nil {
+		t.Fatalf("DialConn: %v", err)
+	}
+	defer conn.Close()
+
+	// Register a panicking test object to verify panic recovery on D-Bus method calls.
+	conn.RegisterObject("/PanicTest", func(msg *DBusMessage) (string, []any, error) {
+		panic("boom")
+	})
+
+	var pauseToggled atomic.Int32
+	var toggledPerm atomic.Value
+	tr := NewTray(State{AllowExec: true, AllowScreen: true}, Callbacks{
+		OnTogglePause:      func() { pauseToggled.Add(1) },
+		OnTogglePermission: func(p string) { toggledPerm.Store(p) },
+	})
+
+	// Watcher is initially offline; StartWithConn must still succeed gracefully.
+	if err := tr.StartWithConn(conn); err != nil {
+		t.Fatalf("StartWithConn without watcher: %v", err)
+	}
+	if regCount.Load() != 0 {
+		t.Fatalf("expected 0 registrations while watcher offline, got %d", regCount.Load())
+	}
+
+	// Bring watcher online and emit NameOwnerChanged -> Tray must auto-register!
+	watcherOnline.Store(true)
+	nocBody, _ := MarshalBody("sss", watcherDest, "", ":1.55")
+	sendFromBus(&DBusMessage{
+		Type:      MsgSignal,
+		Path:      "/org/freedesktop/DBus",
+		Interface: "org.freedesktop.DBus",
+		Member:    "NameOwnerChanged",
+		Sender:    "org.freedesktop.DBus",
+		Signature: "sss",
+		Body:      nocBody,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for regCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if regCount.Load() != 1 {
+		t.Fatalf("expected auto-registration on NameOwnerChanged, got %d", regCount.Load())
+	}
+
+	// 1. Introspect "/" lists child object nodes ("MenuBar" and "StatusNotifierItem").
+	introRep := callClient("/", "org.freedesktop.DBus.Introspectable", "Introspect", "")
+	var rootXML string
+	if err := UnmarshalBody(introRep.Signature, introRep.Body, &rootXML); err != nil {
+		t.Fatalf("Unmarshal Introspect(/): %v", err)
+	}
+	if !strings.Contains(rootXML, `<node name="StatusNotifierItem"/>`) || !strings.Contains(rootXML, `<node name="MenuBar"/>`) {
+		t.Fatalf("root Introspect missing child nodes: %s", rootXML)
+	}
+
+	// 2. Properties.GetAll("") with empty interface name works per D-Bus spec.
+	allRep := callClient(sniPath, "org.freedesktop.DBus.Properties", "GetAll", "s", "")
+	if allRep.Type == MsgError {
+		t.Fatalf("Properties.GetAll('') failed: %v", decodeDBusError(allRep))
+	}
+	var sniProps map[string]Variant
+	if err := UnmarshalBody(allRep.Signature, allRep.Body, &sniProps); err != nil {
+		t.Fatalf("Unmarshal GetAll(''): %v", err)
+	}
+	if _, ok := sniProps["IconThemePath"]; !ok {
+		t.Fatal("expected IconThemePath in SNI properties")
+	}
+
+	// 3. Panicking object handler returns Error.Failed without crashing daemon.
+	panicRep := callClient("/PanicTest", "org.example.Test", "Explode", "")
+	if panicRep.Type != MsgError || panicRep.ErrorName != "org.freedesktop.DBus.Error.Failed" {
+		t.Fatalf("expected Error.Failed from panicking handler, got %+v", panicRep)
+	}
+
+	// 4. Signal deduplication + ItemsPropertiesUpdated with escaped underscores.
+	signalsMu.Lock()
+	signals = nil
+	signalsMu.Unlock()
+
+	// Identical state emits nothing.
+	tr.UpdateState(State{AllowExec: true, AllowScreen: true})
+	signalsMu.Lock()
+	if len(signals) != 0 {
+		t.Fatalf("expected 0 signals for unchanged state, got %d", len(signals))
+	}
+	signalsMu.Unlock()
+
+	// Updating only LastTool emits ItemsPropertiesUpdated (not LayoutUpdated) with "__" mnemonic escape.
+	now := time.Now()
+	tr.UpdateState(State{
+		AllowExec:      true,
+		AllowScreen:    true,
+		LastTool:       "hypr_clients",
+		LastActionTime: now,
+	})
+	signalsMu.Lock()
+	gotSignals := append([]*DBusMessage(nil), signals...)
+	signalsMu.Unlock()
+
+	var sawItemsUpdated bool
+	for _, sig := range gotSignals {
+		if sig.Member == "LayoutUpdated" {
+			t.Fatal("did not expect full LayoutUpdated when only LastTool changed")
+		}
+		if sig.Member == "ItemsPropertiesUpdated" {
+			sawItemsUpdated = true
+			var updated []MenuItemProps
+			var removed []menuItemRemoved
+			if err := UnmarshalBody(sig.Signature, sig.Body, &updated, &removed); err != nil {
+				t.Fatalf("Unmarshal ItemsPropertiesUpdated: %v", err)
+			}
+			if len(updated) != 1 || updated[0].Properties["label"].Value != "Last: hypr__clients (just now)" {
+				t.Fatalf("unexpected ItemsPropertiesUpdated payload: %+v", updated)
+			}
+		}
+	}
+	if !sawItemsUpdated {
+		t.Fatal("expected ItemsPropertiesUpdated signal")
+	}
+
+	// 5. Event validation and callbacks.
+	badEv := callClient(menuPath, menuIface, "Event", "isvu", int32(9999), "clicked", Variant{"s", ""}, uint32(0))
+	if badEv.Type != MsgError {
+		t.Fatal("expected error for unknown menu ID in Event")
+	}
+	okEv := callClient(menuPath, menuIface, "Event", "isvu", menuPermScreen, "clicked", Variant{"s", ""}, uint32(0))
+	if okEv.Type == MsgError {
+		t.Fatalf("Event(menuPermScreen) failed: %v", decodeDBusError(okEv))
+	}
+	actRep := callClient(sniPath, sniIface, "Activate", "ii", int32(0), int32(0))
+	if actRep.Type == MsgError {
+		t.Fatalf("SNI Activate failed: %v", decodeDBusError(actRep))
+	}
+	deadline = time.Now().Add(time.Second)
+	for (pauseToggled.Load() == 0 || toggledPerm.Load() != "screen") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pauseToggled.Load() != 1 || toggledPerm.Load() != "screen" {
+		t.Fatalf("callbacks not fired: pause=%d perm=%v", pauseToggled.Load(), toggledPerm.Load())
 	}
 }
