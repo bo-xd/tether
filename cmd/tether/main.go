@@ -772,6 +772,8 @@ func cmdScreen(ctx context.Context, pm *policy.Manager, args []string, stdout, s
 	scale := fs.Float64("scale", 1.0, "scale factor (e.g. 0.5)")
 	output := fs.String("output", "", "write image to file path")
 	b64Out := fs.Bool("base64", false, "print JSON with base64 image data")
+	waitChange := fs.Bool("wait-change", false, "wait until the captured region changes before returning")
+	changeTimeout := fs.Int("change-timeout-ms", 5000, "max wait in ms for --wait-change")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -785,12 +787,14 @@ func cmdScreen(ctx context.Context, pm *policy.Manager, args []string, stdout, s
 	}
 
 	res, err := screen.Capture(ctx, screen.Options{
-		ActiveWindow: *activeWin,
-		Region:       *region,
-		Format:       *format,
-		Quality:      *quality,
-		Scale:        *scale,
-		OutputPath:   *output,
+		ActiveWindow:    *activeWin,
+		Region:          *region,
+		Format:          *format,
+		Quality:         *quality,
+		Scale:           *scale,
+		OutputPath:      *output,
+		WaitChange:      *waitChange,
+		ChangeTimeoutMs: *changeTimeout,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)

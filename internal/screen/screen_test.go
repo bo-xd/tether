@@ -114,3 +114,25 @@ func TestCaptureNaNScaleAndUnsupportedFormat(t *testing.T) {
 		t.Fatal("expected error for unsupported format")
 	}
 }
+
+func TestCaptureWaitChange(t *testing.T) {
+	calls := 0
+	res, err := Capture(context.Background(), Options{
+		Format:          "png",
+		WaitChange:      true,
+		ChangeTimeoutMs: 1000,
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			calls++
+			if calls < 3 {
+				return makeTestPNG(20, 20), nil
+			}
+			return makeTestPNG(24, 24), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture WaitChange failed: %v", err)
+	}
+	if calls != 3 || res.Width != 24 || res.Height != 24 {
+		t.Fatalf("expected 3rd changed frame 24x24, got calls=%d %dx%d", calls, res.Width, res.Height)
+	}
+}

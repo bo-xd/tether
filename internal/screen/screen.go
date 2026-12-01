@@ -14,18 +14,21 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"tether/internal/hypr"
 )
 
 // Options configures screen capture via grim and Go stdlib image encoding.
 type Options struct {
-	ActiveWindow bool    `json:"active_window,omitempty"`
-	Region       string  `json:"region,omitempty"` // "x,y wxh"
-	Format       string  `json:"format,omitempty"` // "jpeg" (default) or "png"
-	Quality      int     `json:"quality,omitempty"`
-	Scale        float64 `json:"scale,omitempty"`
-	OutputPath   string  `json:"output_path,omitempty"`
+	ActiveWindow    bool    `json:"active_window,omitempty"`
+	Region          string  `json:"region,omitempty"` // "x,y wxh"
+	Format          string  `json:"format,omitempty"` // "jpeg" (default) or "png"
+	Quality         int     `json:"quality,omitempty"`
+	Scale           float64 `json:"scale,omitempty"`
+	OutputPath      string  `json:"output_path,omitempty"`
+	WaitChange      bool    `json:"wait_change,omitempty"`
+	ChangeTimeoutMs int     `json:"change_timeout_ms,omitempty"`
 
 	// Test hooks (unexported in JSON)
 	GrimFunc         func(ctx context.Context, region string) ([]byte, error) `json:"-"`
@@ -57,15 +60,39 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	var pngBytes []byte
-	var err error
-	if opts.GrimFunc != nil {
-		pngBytes, err = opts.GrimFunc(ctx, region)
-	} else {
-		pngBytes, err = runGrim(ctx, region)
+	grab := func() ([]byte, error) {
+		if opts.GrimFunc != nil {
+			return opts.GrimFunc(ctx, region)
+		}
+		return runGrim(ctx, region)
 	}
+
+	pngBytes, err := grab()
 	if err != nil {
 		return Result{}, err
+	}
+	if opts.WaitChange {
+		timeoutMs := opts.ChangeTimeoutMs
+		if timeoutMs <= 0 {
+			timeoutMs = 5000
+		}
+		deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+		baseline := pngBytes
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			case <-time.After(120 * time.Millisecond):
+			}
+			next, err := grab()
+			if err != nil {
+				return Result{}, err
+			}
+			if !bytes.Equal(next, baseline) {
+				pngBytes = next
+				break
+			}
+		}
 	}
 
 	img, err := png.Decode(bytes.NewReader(pngBytes))
