@@ -270,3 +270,28 @@ func TestClosedDeviceReturnsErrorInsteadOfPanic(t *testing.T) {
 		t.Fatal("expected error from TypeText on closed device")
 	}
 }
+
+func TestTypeTextAbortCheck(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-abort", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+
+	calls := 0
+	dev.AbortCheck = func() error {
+		calls++
+		if calls > 2 {
+			return fmt.Errorf("paused")
+		}
+		return nil
+	}
+
+	err = dev.TypeTextWithDelay("abcdef", 0)
+	if err == nil || err.Error() != "paused" {
+		t.Fatalf("expected paused error, got %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected abort on 3rd character, got calls=%d", calls)
+	}
+}

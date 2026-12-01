@@ -477,6 +477,14 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 	}
 	dev := *devPtr
 	dev.Speed = inputSpeed
+	if cs.mgr != nil && !req.DryRun {
+		kind := req.Kind
+		dev.AbortCheck = func() error {
+			return cs.mgr.CheckUinput(kind)
+		}
+	} else {
+		dev.AbortCheck = nil
+	}
 
 	if !req.DryRun && lane != "kbd" {
 		if hc, err := hypr.NewClient(); err == nil {

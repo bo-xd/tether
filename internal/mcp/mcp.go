@@ -461,6 +461,14 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		}
 		dev = *devPtr
 		dev.Speed = inputSpeed
+		if s.Policy != nil {
+			toolName := name
+			dev.AbortCheck = func() error {
+				return s.Policy.CheckUinput(toolName)
+			}
+		} else {
+			dev.AbortCheck = nil
+		}
 		if hc, err := hypr.NewClient(); err == nil {
 			if req.ExpectWindow != "" {
 				if err := hc.CheckActiveWindowMatches(ctx, req.ExpectWindow); err != nil {

@@ -95,6 +95,14 @@ type Device struct {
 	cursorX       int32
 	cursorY       int32
 	Speed         float64
+	AbortCheck    func() error
+}
+
+func (d *Device) checkAbort() error {
+	if d.AbortCheck != nil {
+		return d.AbortCheck()
+	}
+	return nil
 }
 
 func (d *Device) scaledSleep(ms int) {
@@ -285,13 +293,16 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 	var prev rune
 	runes := []rune(text)
 	for i, r := range runes {
+		if err := d.checkAbort(); err != nil {
+			return err
+		}
 		km, ok := charToKey[r]
 		if !ok {
 			if err := d.pasteRune(r); err != nil {
 				return err
 			}
 			if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
-				time.Sleep(time.Duration(delayMs) * time.Millisecond)
+				d.scaledSleep(delayMs)
 			}
 			prev = r
 			continue
@@ -310,7 +321,7 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 		if !d.DryRun {
 			// Varied key hold duration (22-62 ms) for natural keystroke entropy.
 			hold := 22 + rand.Intn(21) + rand.Intn(21)
-			time.Sleep(time.Duration(hold) * time.Millisecond)
+			d.scaledSleep(hold)
 		}
 		if err := d.emit(EvKey, km.Code, 0); err != nil {
 			return err
@@ -339,7 +350,7 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			if r == ' ' || r == '.' || r == ',' || km.Shift || r == prev {
 				pause += 25 + rand.Intn(55)
 			}
-			time.Sleep(time.Duration(pause) * time.Millisecond)
+			d.scaledSleep(pause)
 		}
 		prev = r
 	}
@@ -447,6 +458,9 @@ func (d *Device) MoveRel(dx, dy int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
+			if err := d.checkAbort(); err != nil {
+				return err
+			}
 			d.scaledSleep(8 + rand.Intn(6)) // 8-13 ms
 		}
 	}
@@ -532,6 +546,9 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 			return err
 		}
 		if !d.DryRun && i < steps {
+			if err := d.checkAbort(); err != nil {
+				return err
+			}
 			d.scaledSleep(8 + rand.Intn(6))
 		}
 	}
