@@ -400,3 +400,55 @@ func TestMCPConcurrentToolsCall(t *testing.T) {
 		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
 	}
 }
+
+func TestMCPCDPClickAndToolDescriptions(t *testing.T) {
+	defs := toolDefinitions()
+	var foundCDPClick, foundSeq bool
+	for _, d := range defs {
+		if d.Name == "cdp_click" {
+			foundCDPClick = true
+		}
+		if d.Name == "input_sequence" {
+			foundSeq = true
+			props := d.InputSchema["properties"].(map[string]any)
+			steps := props["steps"].(map[string]any)
+			items := steps["items"].(map[string]any)
+			itemProps := items["properties"].(map[string]any)
+			action := itemProps["action"].(map[string]any)
+			if _, ok := action["enum"]; !ok {
+				t.Fatalf("input_sequence.steps.items.properties.action missing enum")
+			}
+		}
+		props, _ := d.InputSchema["properties"].(map[string]any)
+		for k, v := range props {
+			pm, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			if _, hasDesc := pm["description"]; !hasDesc {
+				t.Fatalf("tool %s property %s missing description", d.Name, k)
+			}
+		}
+	}
+	if !foundCDPClick || !foundSeq {
+		t.Fatalf("missing expected tools: cdp_click=%v input_sequence=%v", foundCDPClick, foundSeq)
+	}
+
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := pm.Update(func(c *policy.Config) { c.ReadOnly = true }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+	res := srv.callTool(context.Background(), toolCallParams{
+		Name:      "cdp_click",
+		Arguments: json.RawMessage(`{"selector":"#submit"}`),
+	})
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "read-only") {
+		t.Fatalf("expected read-only denial for cdp_click, got %+v", res)
+	}
+}

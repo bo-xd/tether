@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,18 +32,24 @@ type Options struct {
 	ChangeTimeoutMs int     `json:"change_timeout_ms,omitempty"`
 
 	// Test hooks (unexported in JSON)
-	GrimFunc         func(ctx context.Context, region string) ([]byte, error) `json:"-"`
-	ActiveRegionFunc func(ctx context.Context) (string, error)                `json:"-"`
+	GrimFunc          func(ctx context.Context, region string) ([]byte, error) `json:"-"`
+	ActiveRegionFunc  func(ctx context.Context) (string, error)                `json:"-"`
+	DesktopBoundsFunc func(ctx context.Context) (int, int, int, int, error)    `json:"-"`
 }
 
 // Result holds the encoded screenshot bytes and metadata.
 type Result struct {
-	Data   []byte `json:"-"`
-	Base64 string `json:"base64,omitempty"`
-	Format string `json:"format"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-	Bytes  int    `json:"bytes"`
+	Data          []byte  `json:"-"`
+	Base64        string  `json:"base64,omitempty"`
+	Format        string  `json:"format"`
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	LogicalWidth  int     `json:"logical_width,omitempty"`
+	LogicalHeight int     `json:"logical_height,omitempty"`
+	OriginX       int     `json:"origin_x"`
+	OriginY       int     `json:"origin_y"`
+	Scale         float64 `json:"scale,omitempty"`
+	Bytes         int     `json:"bytes"`
 }
 
 // Capture grabs the screen (or region / active window) using grim and encodes it.
@@ -95,13 +102,30 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
+	var originX, originY, logicalW, logicalH int
+	if region != "" {
+		if x, y, w, h, ok := parseRegion(region); ok {
+			originX, originY, logicalW, logicalH = x, y, w, h
+		}
+	} else if opts.DesktopBoundsFunc != nil {
+		if x, y, w, h, bErr := opts.DesktopBoundsFunc(ctx); bErr == nil {
+			originX, originY, logicalW, logicalH = x, y, w, h
+		}
+	} else if opts.GrimFunc == nil {
+		if x, y, w, h, bErr := desktopLogicalBounds(ctx); bErr == nil {
+			originX, originY, logicalW, logicalH = x, y, w, h
+		}
+	}
+
 	img, err := png.Decode(bytes.NewReader(pngBytes))
 	if err != nil {
 		return Result{}, fmt.Errorf("screen: decode grim png: %w", err)
 	}
 
+	appliedScale := 1.0
 	if opts.Scale > 0 && opts.Scale != 1.0 && !math.IsInf(opts.Scale, 1) {
 		img = scaleImage(img, opts.Scale)
+		appliedScale = opts.Scale
 	}
 
 	format := strings.ToLower(strings.TrimSpace(opts.Format))
@@ -136,13 +160,22 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	b := img.Bounds()
+	resScale := appliedScale
+	if logicalW > 0 {
+		resScale = math.Round(float64(b.Dx())/float64(logicalW)*10000) / 10000
+	}
 	return Result{
-		Data:   data,
-		Base64: base64.StdEncoding.EncodeToString(data),
-		Format: format,
-		Width:  b.Dx(),
-		Height: b.Dy(),
-		Bytes:  len(data),
+		Data:          data,
+		Base64:        base64.StdEncoding.EncodeToString(data),
+		Format:        format,
+		Width:         b.Dx(),
+		Height:        b.Dy(),
+		LogicalWidth:  logicalW,
+		LogicalHeight: logicalH,
+		OriginX:       originX,
+		OriginY:       originY,
+		Scale:         resScale,
+		Bytes:         len(data),
 	}, nil
 }
 
@@ -191,6 +224,88 @@ func activeWindowRegion(ctx context.Context) (string, error) {
 		return "", errors.New("screen: active window has zero size")
 	}
 	return fmt.Sprintf("%d,%d %dx%d", win.At[0], win.At[1], win.Size[0], win.Size[1]), nil
+}
+
+func parseRegion(region string) (x, y, w, h int, ok bool) {
+	fields := strings.Fields(region)
+	if len(fields) != 2 {
+		return 0, 0, 0, 0, false
+	}
+	xy := strings.Split(fields[0], ",")
+	wh := strings.Split(fields[1], "x")
+	if len(xy) != 2 || len(wh) != 2 {
+		return 0, 0, 0, 0, false
+	}
+	var err error
+	if x, err = strconv.Atoi(xy[0]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if y, err = strconv.Atoi(xy[1]); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if w, err = strconv.Atoi(wh[0]); err != nil || w <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	if h, err = strconv.Atoi(wh[1]); err != nil || h <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return x, y, w, h, true
+}
+
+func desktopLogicalBounds(ctx context.Context) (int, int, int, int, error) {
+	c, err := hypr.NewClient()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	raw, err := c.Monitors(ctx)
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	var monitors []struct {
+		X         int     `json:"x"`
+		Y         int     `json:"y"`
+		Width     int     `json:"width"`
+		Height    int     `json:"height"`
+		Scale     float64 `json:"scale"`
+		Transform int     `json:"transform"`
+	}
+	if err := json.Unmarshal(raw, &monitors); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("screen: parse monitors: %w", err)
+	}
+	if len(monitors) == 0 {
+		return 0, 0, 0, 0, errors.New("screen: no monitors returned")
+	}
+	minX, minY := math.MaxInt, math.MaxInt
+	maxX, maxY := math.MinInt, math.MinInt
+	for _, m := range monitors {
+		scale := m.Scale
+		if scale <= 0 {
+			scale = 1
+		}
+		lw := float64(m.Width) / scale
+		lh := float64(m.Height) / scale
+		if m.Transform%2 == 1 {
+			lw, lh = lh, lw
+		}
+		w := int(math.Round(lw))
+		h := int(math.Round(lh))
+		if m.X < minX {
+			minX = m.X
+		}
+		if m.Y < minY {
+			minY = m.Y
+		}
+		if m.X+w > maxX {
+			maxX = m.X + w
+		}
+		if m.Y+h > maxY {
+			maxY = m.Y + h
+		}
+	}
+	if maxX <= minX || maxY <= minY {
+		return 0, 0, 0, 0, fmt.Errorf("screen: invalid monitor bounds %d,%d..%d,%d", minX, minY, maxX, maxY)
+	}
+	return minX, minY, maxX - minX, maxY - minY, nil
 }
 
 func scaleImage(src image.Image, scale float64) image.Image {

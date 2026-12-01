@@ -50,6 +50,10 @@ func TestCaptureJPEGScaleAndRegion(t *testing.T) {
 	if res.Format != "jpeg" || res.Width != 100 || res.Height != 50 {
 		t.Fatalf("unexpected result: format=%s %dx%d", res.Format, res.Width, res.Height)
 	}
+	if res.OriginX != 10 || res.OriginY != 20 || res.LogicalWidth != 200 || res.LogicalHeight != 100 || res.Scale != 0.5 {
+		t.Fatalf("unexpected logical metadata: origin=(%d,%d) logical=%dx%d scale=%v",
+			res.OriginX, res.OriginY, res.LogicalWidth, res.LogicalHeight, res.Scale)
+	}
 	if _, err := jpeg.Decode(bytes.NewReader(res.Data)); err != nil {
 		t.Fatalf("invalid jpeg output: %v", err)
 	}
@@ -134,5 +138,42 @@ func TestCaptureWaitChange(t *testing.T) {
 	}
 	if calls != 3 || res.Width != 24 || res.Height != 24 {
 		t.Fatalf("expected 3rd changed frame 24x24, got calls=%d %dx%d", calls, res.Width, res.Height)
+	}
+}
+
+func TestCaptureHiDPIScaleMetadata(t *testing.T) {
+	// Simulate 2x HiDPI: logical 1440x900, grim outputs 2880x1800 physical.
+	// With scale=0.5, output image is 1440x900, so effective Scale relative to logical is 1.0.
+	res, err := Capture(context.Background(), Options{
+		Format: "png",
+		Scale:  0.5,
+		DesktopBoundsFunc: func(ctx context.Context) (int, int, int, int, error) {
+			return 0, 0, 1440, 900, nil
+		},
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(288, 180), nil // 1/10th scale stand-in for 2880x1800
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+	if res.Width != 144 || res.Height != 90 || res.LogicalWidth != 1440 || res.LogicalHeight != 900 || res.Scale != 0.1 {
+		t.Fatalf("unexpected HiDPI scaled metadata: %+v", res)
+	}
+
+	// Active window on 2x HiDPI: region "5,39 100x50", grim outputs 200x100, scale=0.5 -> 100x50, Scale=1.0.
+	res2, err := Capture(context.Background(), Options{
+		Format: "png",
+		Region: "-10,39 100x50",
+		Scale:  0.5,
+		GrimFunc: func(ctx context.Context, region string) ([]byte, error) {
+			return makeTestPNG(200, 100), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Capture region failed: %v", err)
+	}
+	if res2.OriginX != -10 || res2.OriginY != 39 || res2.LogicalWidth != 100 || res2.LogicalHeight != 50 || res2.Width != 100 || res2.Height != 50 || res2.Scale != 1.0 {
+		t.Fatalf("unexpected region HiDPI metadata: %+v", res2)
 	}
 }

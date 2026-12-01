@@ -435,3 +435,109 @@ func TestReadFrameMaxSize(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestCaptureScreenshotScaleUsesViewportSizeAndClick(t *testing.T) {
+	var mouseEvents []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		accept := computeAccept(r.Header.Get("Sec-WebSocket-Key"))
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		_ = rw.Flush()
+
+		for {
+			data, opcode, err := readClientFrame(rw.Reader)
+			if err != nil || opcode == 0x8 {
+				return
+			}
+			var req rpcRequest
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			var result any
+			switch req.Method {
+			case "Runtime.evaluate":
+				pStr := fmt.Sprint(req.Params)
+				switch {
+				case strings.Contains(pStr, "window.innerWidth"):
+					result = map[string]any{"result": map[string]any{"value": map[string]any{"w": 1280, "h": 720}}}
+				case strings.Contains(pStr, `"button#missing"`):
+					result = map[string]any{"result": map[string]any{"value": map[string]any{"error": "element not found"}}}
+				case strings.Contains(pStr, `"button#submit"`):
+					result = map[string]any{"result": map[string]any{"value": map[string]any{"x": 120.5, "y": 45.5}}}
+				default:
+					result = map[string]any{"result": map[string]any{"value": nil}}
+				}
+			case "Page.captureScreenshot":
+				pBytes, _ := json.Marshal(req.Params)
+				result = map[string]any{"data": string(pBytes)}
+			case "Input.dispatchMouseEvent":
+				pBytes, _ := json.Marshal(req.Params)
+				mouseEvents = append(mouseEvents, string(pBytes))
+				result = map[string]any{}
+			default:
+				result = map[string]any{}
+			}
+			respBytes, _ := json.Marshal(map[string]any{
+				"id":     req.ID,
+				"result": result,
+			})
+			if err := writeServerTextFrame(conn, respBytes); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := Connect(ctx, "ws://"+strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close()
+
+	// Scale without Clip should query viewport size (1280x720), not hardcode 1920x1080.
+	shot, err := conn.CaptureScreenshot(ctx, &ScreenshotOptions{Scale: 0.5})
+	if err != nil {
+		t.Fatalf("CaptureScreenshot scale: %v", err)
+	}
+	if !strings.Contains(shot, `"width":1280`) || !strings.Contains(shot, `"height":720`) || !strings.Contains(shot, `"scale":0.5`) {
+		t.Fatalf("expected viewport 1280x720 clip at scale 0.5, got %s", shot)
+	}
+	if strings.Contains(shot, "1920") || strings.Contains(shot, "1080") {
+		t.Fatalf("unexpected hardcoded 1920x1080 in %s", shot)
+	}
+
+	// ClickSelector missing element.
+	if err := conn.ClickSelector(ctx, "button#missing"); err == nil || !strings.Contains(err.Error(), "element not found") {
+		t.Fatalf("expected element not found error, got %v", err)
+	}
+
+	// ClickSelector valid element dispatches mouseMoved, mousePressed, mouseReleased.
+	if err := conn.ClickSelector(ctx, "button#submit"); err != nil {
+		t.Fatalf("ClickSelector: %v", err)
+	}
+	if len(mouseEvents) != 3 {
+		t.Fatalf("expected 3 mouse events, got %d: %v", len(mouseEvents), mouseEvents)
+	}
+	if !strings.Contains(mouseEvents[0], `"type":"mouseMoved"`) ||
+		!strings.Contains(mouseEvents[1], `"type":"mousePressed"`) || !strings.Contains(mouseEvents[1], `"button":"left"`) ||
+		!strings.Contains(mouseEvents[2], `"type":"mouseReleased"`) || !strings.Contains(mouseEvents[2], `"x":120.5`) {
+		t.Fatalf("unexpected mouse events: %v", mouseEvents)
+	}
+
+	// Verify domSummaryJS includes viewport clipping and viewport/dpr metadata.
+	for _, want := range []string{"inner_width", "inner_height", "dpr: window.devicePixelRatio", "r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh"} {
+		if !strings.Contains(domSummaryJS, want) {
+			t.Fatalf("domSummaryJS missing %q", want)
+		}
+	}
+}

@@ -155,6 +155,75 @@ func TestDesktopBounds(t *testing.T) {
 	if _, _, err := ec.DesktopBounds(context.Background()); err == nil {
 		t.Fatal("expected error for empty monitors")
 	}
+
+	cases := []struct {
+		name      string
+		monitors  string
+		wantMinX  int32
+		wantMinY  int32
+		wantW     int32
+		wantH     int32
+	}{
+		{
+			name:     "hidpi scale 2",
+			monitors: `[{"id":0,"x":0,"y":0,"width":2880,"height":1800,"scale":2,"transform":0}]`,
+			wantW:    1440,
+			wantH:    900,
+		},
+		{
+			name:     "odd transform swaps width and height",
+			monitors: `[{"id":0,"x":0,"y":0,"width":1920,"height":1080,"scale":1,"transform":1}]`,
+			wantW:    1080,
+			wantH:    1920,
+		},
+		{
+			name:     "transform 3 with scale 2",
+			monitors: `[{"id":0,"x":0,"y":0,"width":2880,"height":1800,"scale":2,"transform":3}]`,
+			wantW:    900,
+			wantH:    1440,
+		},
+		{
+			name:     "transform 2 keeps orientation",
+			monitors: `[{"id":0,"x":0,"y":0,"width":1920,"height":1080,"scale":1.5,"transform":2}]`,
+			wantW:    1280,
+			wantH:    720,
+		},
+		{
+			name:     "multi-monitor with negative origin and mixed scale",
+			monitors: `[{"id":0,"x":-1920,"y":-100,"width":1920,"height":1080,"scale":1,"transform":0},{"id":1,"x":0,"y":0,"width":2880,"height":1800,"scale":2,"transform":0}]`,
+			wantMinX: -1920,
+			wantMinY: -100,
+			wantW:    3360,
+			wantH:    1080,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := startMockHyprSocket(t, func(cmd string) string {
+				if cmd == "j/monitors" {
+					return tc.monitors
+				}
+				return "unknown"
+			})
+			mc := &Client{SocketPath: ms, Timeout: time.Second}
+			minX, minY, gw, gh, err := mc.DesktopGeometry(context.Background())
+			if err != nil {
+				t.Fatalf("DesktopGeometry failed: %v", err)
+			}
+			if minX != tc.wantMinX || minY != tc.wantMinY || gw != tc.wantW || gh != tc.wantH {
+				t.Fatalf("DesktopGeometry = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+					minX, minY, gw, gh, tc.wantMinX, tc.wantMinY, tc.wantW, tc.wantH)
+			}
+			bw, bh, err := mc.DesktopBounds(context.Background())
+			if err != nil {
+				t.Fatalf("DesktopBounds failed: %v", err)
+			}
+			if bw != tc.wantW || bh != tc.wantH {
+				t.Fatalf("DesktopBounds = (%d, %d), want (%d, %d)", bw, bh, tc.wantW, tc.wantH)
+			}
+		})
+	}
 }
 
 func TestSubscribeEvents(t *testing.T) {

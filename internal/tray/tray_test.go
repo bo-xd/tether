@@ -8,12 +8,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"tether/internal/policy"
+	"tether/internal/uinput"
 )
 
 func TestWebUITokenAuthAndConfigSave(t *testing.T) {
@@ -323,5 +326,104 @@ func TestControlSocketInputForwarding(t *testing.T) {
 	srv.ptrMu.Unlock()
 	if afterCloseDev != nil {
 		t.Fatalf("expected uinputDev to remain nil after Close, got %v", afterCloseDev)
+	}
+}
+
+func startMockHyprForTray(t *testing.T, monitorsJSON, activeWinJSON string) {
+	t.Helper()
+	runtimeDir := t.TempDir()
+	sig := "test-sig"
+	hyprDir := filepath.Join(runtimeDir, "hypr", sig)
+	if err := os.MkdirAll(hyprDir, 0o700); err != nil {
+		t.Fatalf("mkdir hypr dir: %v", err)
+	}
+	sockPath := filepath.Join(hyprDir, ".socket.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", sig)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				n, _ := c.Read(buf)
+				cmd := strings.TrimSpace(string(buf[:n]))
+				switch cmd {
+				case "j/monitors":
+					_, _ = c.Write([]byte(monitorsJSON))
+				case "j/activewindow":
+					_, _ = c.Write([]byte(activeWinJSON))
+				default:
+					_, _ = c.Write([]byte("unknown"))
+				}
+			}(conn)
+		}
+	}()
+}
+
+func TestResolveInputOffsetsActiveWindowOverridesScreenSize(t *testing.T) {
+	startMockHyprForTray(t,
+		`[{"id":0,"x":0,"y":0,"width":2880,"height":1800,"scale":2,"transform":0}]`,
+		`{"at":[5,39],"size":[1430,856]}`,
+	)
+
+	req := InputRequest{
+		Kind:         "click-at",
+		X:            100,
+		Y:            50,
+		ScreenW:      1430,
+		ScreenH:      856,
+		ActiveWindow: true,
+	}
+	if err := ResolveInputOffsets(context.Background(), &req); err != nil {
+		t.Fatalf("ResolveInputOffsets: %v", err)
+	}
+	if req.X != 105 || req.Y != 89 || req.ScreenW != 1440 || req.ScreenH != 900 {
+		t.Fatalf("got (%d,%d) on %dx%d, want (105,89) on 1440x900", req.X, req.Y, req.ScreenW, req.ScreenH)
+	}
+
+	seqReq := InputRequest{
+		Kind: "sequence",
+		Steps: []uinput.SequenceStep{
+			{Action: "click_at", X: 200, Y: 100, ScreenW: 1430, ScreenH: 856, ActiveWindow: true},
+		},
+	}
+	if err := ResolveInputOffsets(context.Background(), &seqReq); err != nil {
+		t.Fatalf("ResolveInputOffsets sequence: %v", err)
+	}
+	s := seqReq.Steps[0]
+	if s.X != 205 || s.Y != 139 || s.ScreenW != 1440 || s.ScreenH != 900 {
+		t.Fatalf("sequence step got (%d,%d) on %dx%d, want (205,139) on 1440x900", s.X, s.Y, s.ScreenW, s.ScreenH)
+	}
+}
+
+func TestResolveInputOffsetsNegativeMonitorOrigin(t *testing.T) {
+	startMockHyprForTray(t,
+		`[{"id":0,"x":-1920,"y":0,"width":1920,"height":1080,"scale":1},{"id":1,"x":0,"y":0,"width":2880,"height":1800,"scale":2}]`,
+		`{"at":[-1915,39],"size":[1910,1000]}`,
+	)
+
+	req := InputRequest{
+		Kind:         "move-abs",
+		X:            100,
+		Y:            50,
+		ScreenW:      1910,
+		ScreenH:      1000,
+		ActiveWindow: true,
+	}
+	if err := ResolveInputOffsets(context.Background(), &req); err != nil {
+		t.Fatalf("ResolveInputOffsets: %v", err)
+	}
+	if req.X != 105 || req.Y != 89 || req.ScreenW != 3360 || req.ScreenH != 1080 {
+		t.Fatalf("got (%d,%d) on %dx%d, want (105,89) on 3360x1080", req.X, req.Y, req.ScreenW, req.ScreenH)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -123,37 +124,71 @@ func (c *Client) Monitors(ctx context.Context) (json.RawMessage, error) {
 	return c.QueryJSON(ctx, "j/monitors")
 }
 
-// DesktopBounds queries j/monitors and returns total desktop bounds (max(x+width), max(y+height)).
-func (c *Client) DesktopBounds(ctx context.Context) (int32, int32, error) {
+// DesktopGeometry queries j/monitors and returns the logical desktop bounding box
+// origin (minX, minY) and dimensions (width, height) in compositor coordinates.
+func (c *Client) DesktopGeometry(ctx context.Context) (minX, minY, width, height int32, err error) {
 	raw, err := c.Monitors(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	var monitors []struct {
-		X      int32 `json:"x"`
-		Y      int32 `json:"y"`
-		Width  int32 `json:"width"`
-		Height int32 `json:"height"`
+		X         int32   `json:"x"`
+		Y         int32   `json:"y"`
+		Width     int32   `json:"width"`
+		Height    int32   `json:"height"`
+		Scale     float64 `json:"scale"`
+		Transform int32   `json:"transform"`
 	}
 	if err := json.Unmarshal(raw, &monitors); err != nil {
-		return 0, 0, fmt.Errorf("hypr: decode monitors: %w", err)
+		return 0, 0, 0, 0, fmt.Errorf("hypr: decode monitors: %w", err)
 	}
 	if len(monitors) == 0 {
-		return 0, 0, errors.New("hypr: no monitors returned")
+		return 0, 0, 0, 0, errors.New("hypr: no monitors returned")
 	}
-	var maxW, maxH int32
-	for _, m := range monitors {
-		if right := m.X + m.Width; right > maxW {
-			maxW = right
+	var maxX, maxY int32
+	for i, m := range monitors {
+		scale := m.Scale
+		if scale <= 0 {
+			scale = 1.0
 		}
-		if bottom := m.Y + m.Height; bottom > maxH {
-			maxH = bottom
+		physW, physH := m.Width, m.Height
+		if m.Transform%2 != 0 {
+			physW, physH = physH, physW
+		}
+		lw := int32(math.Round(float64(physW) / scale))
+		lh := int32(math.Round(float64(physH) / scale))
+		right := m.X + lw
+		bottom := m.Y + lh
+		if i == 0 {
+			minX, minY = m.X, m.Y
+			maxX, maxY = right, bottom
+			continue
+		}
+		if m.X < minX {
+			minX = m.X
+		}
+		if m.Y < minY {
+			minY = m.Y
+		}
+		if right > maxX {
+			maxX = right
+		}
+		if bottom > maxY {
+			maxY = bottom
 		}
 	}
-	if maxW <= 0 || maxH <= 0 {
-		return 0, 0, fmt.Errorf("hypr: invalid desktop bounds %dx%d", maxW, maxH)
+	w := maxX - minX
+	h := maxY - minY
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, 0, fmt.Errorf("hypr: invalid desktop bounds %dx%d", w, h)
 	}
-	return maxW, maxH, nil
+	return minX, minY, w, h, nil
+}
+
+// DesktopBounds queries j/monitors and returns total logical desktop bounds (width, height).
+func (c *Client) DesktopBounds(ctx context.Context) (int32, int32, error) {
+	_, _, w, h, err := c.DesktopGeometry(ctx)
+	return w, h, err
 }
 
 // CursorPos returns the current pointer position (x, y) in compositor coordinates.

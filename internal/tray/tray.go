@@ -515,14 +515,14 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		return nil
 	}
 	needWin := req.ActiveWindow
-	needBounds := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ScreenW <= 0 || req.ScreenH <= 0)
+	needBounds := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ActiveWindow || req.ScreenW <= 0 || req.ScreenH <= 0)
 	for _, s := range req.Steps {
 		act := strings.ToLower(strings.TrimSpace(s.Action))
 		if act == "move_abs" || act == "click_at" {
 			if s.ActiveWindow {
 				needWin = true
 			}
-			if s.ScreenW <= 0 || s.ScreenH <= 0 {
+			if req.ActiveWindow || s.ActiveWindow || s.ScreenW <= 0 || s.ScreenH <= 0 {
 				needBounds = true
 			}
 		}
@@ -540,24 +540,31 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		if err != nil {
 			return err
 		}
-		if req.ActiveWindow && (req.Kind == "move-abs" || req.Kind == "click-at") {
-			req.X += ox
-			req.Y += oy
-		}
 	}
-	var bw, bh int32
+	var minX, minY, bw, bh int32
 	if needBounds {
-		bw, bh, err = hc.DesktopBounds(ctx)
+		minX, minY, bw, bh, err = hc.DesktopGeometry(ctx)
 		if err != nil {
 			return err
 		}
-		if req.Kind == "move-abs" || req.Kind == "click-at" {
+	}
+	if req.Kind == "move-abs" || req.Kind == "click-at" {
+		if req.ActiveWindow {
+			req.X += ox
+			req.Y += oy
+			req.ScreenW = bw
+			req.ScreenH = bh
+		} else {
 			if req.ScreenW <= 0 {
 				req.ScreenW = bw
 			}
 			if req.ScreenH <= 0 {
 				req.ScreenH = bh
 			}
+		}
+		if needBounds {
+			req.X -= minX
+			req.Y -= minY
 		}
 	}
 	for i := range req.Steps {
@@ -569,12 +576,19 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		if req.ActiveWindow || s.ActiveWindow {
 			s.X += ox
 			s.Y += oy
-		}
-		if s.ScreenW <= 0 {
 			s.ScreenW = bw
-		}
-		if s.ScreenH <= 0 {
 			s.ScreenH = bh
+		} else {
+			if s.ScreenW <= 0 {
+				s.ScreenW = bw
+			}
+			if s.ScreenH <= 0 {
+				s.ScreenH = bh
+			}
+		}
+		if needBounds {
+			s.X -= minX
+			s.Y -= minY
 		}
 	}
 	return nil

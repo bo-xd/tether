@@ -615,6 +615,9 @@ func (d *Device) Click(button string) error {
 	if err := d.sync(); err != nil {
 		return err
 	}
+	if !d.DryRun {
+		d.scaledSleep(20)
+	}
 	if err := d.emit(EvKey, btn, 0); err != nil {
 		return err
 	}

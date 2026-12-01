@@ -305,7 +305,13 @@ func (c *Conn) CaptureScreenshot(ctx context.Context, opts *ScreenshotOptions) (
 			}
 			params["clip"] = clip
 		} else if opts.Scale > 0 && opts.Scale != 1 {
-			params["clip"] = ViewportClip{X: 0, Y: 0, Width: 1920, Height: 1080, Scale: opts.Scale}
+			w, h, err := c.viewportSize(ctx)
+			if err != nil {
+				return "", err
+			}
+			if w > 0 && h > 0 {
+				params["clip"] = ViewportClip{X: 0, Y: 0, Width: w, Height: h, Scale: opts.Scale}
+			}
 		}
 	}
 
@@ -333,12 +339,15 @@ func (c *Conn) Screenshot(ctx context.Context) (string, error) {
 }
 
 const domSummaryJS = `(() => {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
   const els = document.querySelectorAll('a,button,input,select,textarea,[role="button"]');
   const out = [];
   for (const el of els) {
     if (out.length >= 80) break;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
+    if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
     const st = getComputedStyle(el);
     if (st.visibility === 'hidden' || st.display === 'none') continue;
     let sel = el.tagName.toLowerCase();
@@ -361,6 +370,9 @@ const domSummaryJS = `(() => {
   return {
     title: document.title,
     url: location.href,
+    inner_width: vw,
+    inner_height: vh,
+    dpr: window.devicePixelRatio || 1,
     chrome_top: Math.max(0, Math.round(window.outerHeight - window.innerHeight)),
     items: out
   };
@@ -384,6 +396,82 @@ func (c *Conn) DispatchMouse(ctx context.Context, eventType string, x, y float64
 	}
 	_, err := c.Call(ctx, "Input.dispatchMouseEvent", params)
 	return err
+}
+
+// ClickAt dispatches a left mouse click at CSS viewport coordinates (x, y).
+func (c *Conn) ClickAt(ctx context.Context, x, y float64) error {
+	if err := c.DispatchMouse(ctx, "mouseMoved", x, y, ""); err != nil {
+		return err
+	}
+	if err := c.DispatchMouse(ctx, "mousePressed", x, y, "left"); err != nil {
+		return err
+	}
+	return c.DispatchMouse(ctx, "mouseReleased", x, y, "left")
+}
+
+// ClickSelector scrolls the first element matching selector into view and clicks its center.
+func (c *Conn) ClickSelector(ctx context.Context, selector string) error {
+	if strings.TrimSpace(selector) == "" {
+		return fmt.Errorf("cdp: click selector: empty selector")
+	}
+	selJSON, err := json.Marshal(selector)
+	if err != nil {
+		return err
+	}
+	expr := fmt.Sprintf(`(() => {
+  const el = document.querySelector(%s);
+  if (!el) return {error: "element not found"};
+  el.scrollIntoView({block: "center", inline: "center"});
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return {error: "element has zero size"};
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+})()`, string(selJSON))
+
+	raw, err := c.Evaluate(ctx, expr)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+		Result struct {
+			Value struct {
+				X     float64 `json:"x"`
+				Y     float64 `json:"y"`
+				Error string  `json:"error"`
+			} `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return fmt.Errorf("cdp: parse click target: %w", err)
+	}
+	if out.ExceptionDetails != nil {
+		return fmt.Errorf("cdp: click %q: %s", selector, out.ExceptionDetails.Text)
+	}
+	if out.Result.Value.Error != "" {
+		return fmt.Errorf("cdp: click %q: %s", selector, out.Result.Value.Error)
+	}
+	return c.ClickAt(ctx, out.Result.Value.X, out.Result.Value.Y)
+}
+
+func (c *Conn) viewportSize(ctx context.Context) (float64, float64, error) {
+	raw, err := c.Evaluate(ctx, `({w: window.innerWidth, h: window.innerHeight})`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var out struct {
+		Result struct {
+			Value struct {
+				W float64 `json:"w"`
+				H float64 `json:"h"`
+			} `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return 0, 0, fmt.Errorf("cdp: parse viewport size: %w", err)
+	}
+	return out.Result.Value.W, out.Result.Value.H, nil
 }
 
 // DispatchKey sends Input.dispatchKeyEvent.

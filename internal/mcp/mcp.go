@@ -238,7 +238,7 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "cdp_targets":
 		return s.callCDPTargets(ctx, params.Arguments)
 
-	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary":
+	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click":
 		return s.callCDPTool(ctx, params.Name, params.Arguments)
 
 	default:
@@ -531,6 +531,10 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		BaseURL    string            `json:"base_url"`
 		URL        string            `json:"url"`
 		Expression string            `json:"expression"`
+		Selector   string            `json:"selector"`
+		X          *float64          `json:"x"`
+		Y          *float64          `json:"y"`
+		Button     string            `json:"button"`
 		Format     string            `json:"format"`
 		Quality    int               `json:"quality"`
 		Scale      float64           `json:"scale"`
@@ -540,7 +544,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		return errTool(err)
 	}
 
-	isMutation := name == "cdp_navigate" || name == "cdp_eval"
+	isMutation := name == "cdp_navigate" || name == "cdp_eval" || name == "cdp_click"
 	if s.Policy != nil {
 		if err := s.Policy.CheckCDP(name, args.URL, isMutation); err != nil {
 			s.pushTrayAudit("cdp", name, false, err.Error())
@@ -590,6 +594,34 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
+	case "cdp_click":
+		if args.Selector != "" {
+			if err := conn.ClickSelector(ctx, args.Selector); err != nil {
+				return errTool(err)
+			}
+			s.pushTrayAudit("cdp", name, true, "")
+			return okTool("ok")
+		}
+		if args.X == nil || args.Y == nil {
+			return errTool(fmt.Errorf("cdp_click requires selector or both x and y"))
+		}
+		if args.Button != "" && args.Button != "left" {
+			if err := conn.DispatchMouse(ctx, "mouseMoved", *args.X, *args.Y, "none"); err != nil {
+				return errTool(err)
+			}
+			if err := conn.DispatchMouse(ctx, "mousePressed", *args.X, *args.Y, args.Button); err != nil {
+				return errTool(err)
+			}
+			if err := conn.DispatchMouse(ctx, "mouseReleased", *args.X, *args.Y, args.Button); err != nil {
+				return errTool(err)
+			}
+		} else {
+			if err := conn.ClickAt(ctx, *args.X, *args.Y); err != nil {
+				return errTool(err)
+			}
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
 	case "cdp_screenshot":
 		b64, err := conn.CaptureScreenshot(ctx, &cdp.ScreenshotOptions{
 			Format:  args.Format,
@@ -770,13 +802,25 @@ func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage)
 		return errTool(err)
 	}
 	s.pushTrayAudit("screen", "capture", true, "")
-	meta, _ := json.Marshal(map[string]any{
+	metaMap := map[string]any{
 		"format":      res.Format,
 		"width":       res.Width,
 		"height":      res.Height,
+		"origin_x":    res.OriginX,
+		"origin_y":    res.OriginY,
 		"bytes":       res.Bytes,
 		"output_path": opts.OutputPath,
-	})
+	}
+	if res.LogicalWidth > 0 {
+		metaMap["logical_width"] = res.LogicalWidth
+	}
+	if res.LogicalHeight > 0 {
+		metaMap["logical_height"] = res.LogicalHeight
+	}
+	if res.Scale > 0 {
+		metaMap["scale"] = res.Scale
+	}
+	meta, _ := json.Marshal(metaMap)
 	b64 := res.Base64
 	if b64 == "" && len(res.Data) > 0 {
 		b64 = base64.StdEncoding.EncodeToString(res.Data)
@@ -900,10 +944,13 @@ func schema(props map[string]any, required ...string) map[string]any {
 	return s
 }
 
-func strProp() map[string]any  { return map[string]any{"type": "string"} }
-func boolProp() map[string]any { return map[string]any{"type": "boolean"} }
-func intProp() map[string]any  { return map[string]any{"type": "integer"} }
-func numProp() map[string]any  { return map[string]any{"type": "number"} }
+func prop(typ, desc string) map[string]any {
+	return map[string]any{"type": typ, "description": desc}
+}
+func strPropD(desc string) map[string]any  { return prop("string", desc) }
+func boolPropD(desc string) map[string]any { return prop("boolean", desc) }
+func intPropD(desc string) map[string]any  { return prop("integer", desc) }
+func numPropD(desc string) map[string]any  { return prop("number", desc) }
 
 func toolDefinitions() []toolDef {
 	return []toolDef{
@@ -911,93 +958,215 @@ func toolDefinitions() []toolDef {
 			Name:        "exec",
 			Description: "Run command or shell script",
 			InputSchema: schema(map[string]any{
-				"command":     strProp(),
-				"args":        map[string]any{"type": "array", "items": strProp()},
-				"shell":       boolProp(),
-				"dir":         strProp(),
-				"timeout_ms":  intProp(),
-				"full_output": boolProp(),
+				"command":     strPropD("Executable name or shell command string (when shell=true)"),
+				"args":        map[string]any{"type": "array", "items": strPropD("Command argument"), "description": "Arguments passed to command"},
+				"shell":       boolPropD("Run command via sh -c"),
+				"dir":         strPropD("Working directory"),
+				"timeout_ms":  intPropD("Timeout in milliseconds"),
+				"full_output": boolPropD("Disable head+tail output truncation"),
 			}, "command"),
 		},
-		{Name: "hypr_workspaces", Description: "List workspaces", InputSchema: schema(map[string]any{"verbose": boolProp()})},
-		{Name: "hypr_clients", Description: "List windows", InputSchema: schema(map[string]any{"verbose": boolProp()})},
+		{Name: "hypr_workspaces", Description: "List workspaces", InputSchema: schema(map[string]any{"verbose": boolPropD("Return full Hyprland JSON fields")})},
+		{Name: "hypr_clients", Description: "List windows", InputSchema: schema(map[string]any{"verbose": boolPropD("Return full Hyprland JSON fields")})},
 		{Name: "hypr_activewindow", Description: "Get active window", InputSchema: schema(map[string]any{})},
-		{Name: "hypr_monitors", Description: "List monitors", InputSchema: schema(map[string]any{"verbose": boolProp()})},
+		{Name: "hypr_monitors", Description: "List monitors", InputSchema: schema(map[string]any{"verbose": boolPropD("Return full Hyprland JSON fields")})},
 		{
 			Name:        "hypr_dispatch",
 			Description: "Run Hyprland dispatcher (Lua or legacy)",
 			InputSchema: schema(map[string]any{
-				"dispatcher": strProp(),
-				"args":       map[string]any{"type": "array", "items": strProp()},
+				"dispatcher": strPropD("Dispatcher name or Hyprland Lua expression"),
+				"args":       map[string]any{"type": "array", "items": strPropD("Dispatcher argument"), "description": "Optional dispatcher arguments"},
 			}, "dispatcher"),
 		},
-		{Name: "input_type", Description: "Type text", InputSchema: schema(map[string]any{"text": strProp(), "delay_ms": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "text")},
-		{Name: "input_key", Description: "Send key combo", InputSchema: schema(map[string]any{"combo": strProp(), "expect_window": strProp(), "dry_run": boolProp()}, "combo")},
-		{Name: "input_move", Description: "Move mouse", InputSchema: schema(map[string]any{"dx": intProp(), "dy": intProp(), "speed": numProp(), "expect_window": strProp(), "dry_run": boolProp()}, "dx", "dy")},
-		{Name: "input_click", Description: "Click mouse", InputSchema: schema(map[string]any{"button": strProp(), "expect_window": strProp(), "dry_run": boolProp()})},
+		{
+			Name:        "input_type",
+			Description: "Type text via virtual keyboard",
+			InputSchema: schema(map[string]any{
+				"text":          strPropD("Text to type"),
+				"delay_ms":      intPropD("Per-keystroke delay in ms"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}, "text"),
+		},
+		{
+			Name:        "input_key",
+			Description: "Send key combo via virtual keyboard",
+			InputSchema: schema(map[string]any{
+				"combo":         strPropD("Key combo (e.g. 'ctrl+c', 'Return', 'alt+Tab')"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}, "combo"),
+		},
+		{
+			Name:        "input_move",
+			Description: "Move mouse by relative delta",
+			InputSchema: schema(map[string]any{
+				"dx":            intPropD("Relative X delta in logical pixels"),
+				"dy":            intPropD("Relative Y delta in logical pixels"),
+				"speed":         numPropD("Pointer speed multiplier"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}, "dx", "dy"),
+		},
+		{
+			Name:        "input_click",
+			Description: "Click mouse button at current cursor position",
+			InputSchema: schema(map[string]any{
+				"button":        strPropD("Mouse button: left (default), right, middle"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}),
+		},
 		{
 			Name:        "input_click_at",
-			Description: "Move mouse to pixel (x,y) on (screen_w x screen_h) and click (auto-resolves bounds; set active_window=true for window-relative)",
+			Description: "Move mouse to logical (x,y) on (screen_w x screen_h) and click. Uses global logical coords by default (auto-resolves desktop bounds from hypr_monitors); set active_window=true only for window-relative coords.",
 			InputSchema: schema(map[string]any{
-				"x": intProp(), "y": intProp(), "screen_w": intProp(), "screen_h": intProp(),
-				"active_window": boolProp(), "expect_window": strProp(), "speed": numProp(),
-				"button": strProp(), "dry_run": boolProp(),
+				"x":             intPropD("Target X in logical pixels (global by default, or window-relative if active_window=true)"),
+				"y":             intPropD("Target Y in logical pixels (global by default, or window-relative if active_window=true)"),
+				"screen_w":      intPropD("Optional logical desktop width (omit or 0 to auto-resolve from hypr_monitors)"),
+				"screen_h":      intPropD("Optional logical desktop height (omit or 0 to auto-resolve from hypr_monitors)"),
+				"active_window": boolPropD("Interpret (x, y) relative to active window origin; do NOT set true for global a11y_tree coords"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"speed":         numPropD("Pointer speed multiplier"),
+				"button":        strPropD("Mouse button: left (default), right, middle"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
 			}, "x", "y"),
 		},
-		{Name: "input_scroll", Description: "Scroll wheel", InputSchema: schema(map[string]any{"delta": intProp(), "expect_window": strProp(), "dry_run": boolProp()}, "delta")},
+		{
+			Name:        "input_scroll",
+			Description: "Scroll mouse wheel",
+			InputSchema: schema(map[string]any{
+				"delta":         intPropD("Scroll wheel delta (positive=up, negative=down)"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}, "delta"),
+		},
 		{
 			Name:        "input_sequence",
-			Description: "Run batched input steps",
+			Description: "Run batched input steps on one virtual device; enforces expect_window before each step",
 			InputSchema: schema(map[string]any{
-				"steps":         map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"active_window": boolProp(),
-				"expect_window": strProp(),
-				"speed":         numProp(),
-				"dry_run":       boolProp(),
+				"steps": map[string]any{
+					"type":        "array",
+					"description": "Ordered list of input steps",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"action": map[string]any{
+								"type":        "string",
+								"enum":        []string{"type", "key", "move", "move_abs", "click", "click_at", "scroll", "sleep_ms"},
+								"description": "Step action name",
+							},
+							"text":          strPropD("Text to type (for action=type)"),
+							"combo":         strPropD("Key combo e.g. 'ctrl+c' (for action=key)"),
+							"dx":            intPropD("Relative X delta in logical pixels (for action=move)"),
+							"dy":            intPropD("Relative Y delta in logical pixels (for action=move)"),
+							"x":             intPropD("Target logical X coordinate (for action=move_abs, click_at)"),
+							"y":             intPropD("Target logical Y coordinate (for action=move_abs, click_at)"),
+							"screen_w":      intPropD("Optional logical desktop width (omit or 0 to auto-resolve)"),
+							"screen_h":      intPropD("Optional logical desktop height (omit or 0 to auto-resolve)"),
+							"active_window": boolPropD("Interpret (x, y) relative to active window origin"),
+							"button":        strPropD("Mouse button: left, right, middle (for action=click, click_at)"),
+							"delta":         intPropD("Scroll delta: positive=up, negative=down (for action=scroll)"),
+							"sleep_ms":      intPropD("Delay in milliseconds (for action=sleep_ms)"),
+							"speed":         numPropD("Pointer speed multiplier for this step"),
+						},
+						"required": []string{"action"},
+					},
+				},
+				"active_window": boolPropD("Default active_window for move_abs/click_at steps"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"speed":         numPropD("Default pointer speed multiplier"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
 			}, "steps"),
 		},
 		{
 			Name:        "a11y_tree",
-			Description: "Query AT-SPI2 accessibility tree for visible UI elements and screen coordinates",
+			Description: "Query AT-SPI2 accessibility tree for visible UI elements; returns global logical (cx, cy) screen coordinates (pass to input_click_at with active_window=false)",
 			InputSchema: schema(map[string]any{
-				"app":       strProp(),
-				"role":      strProp(),
-				"text":      strProp(),
-				"max_depth": intProp(),
-				"max_items": intProp(),
+				"app":       strPropD("Case-insensitive application name substring filter"),
+				"role":      strPropD("Case-insensitive role substring filter (e.g. button, link, text)"),
+				"text":      strPropD("Case-insensitive accessible name/text substring filter"),
+				"max_depth": intPropD("Maximum tree depth to traverse (default 12)"),
+				"max_items": intPropD("Maximum matching nodes to return (default 80)"),
 			}),
 		},
 		{
 			Name:        "screen_capture",
-			Description: "Capture screen/region/active window via grim (JPEG q60 default)",
+			Description: "Capture screen/region/active window via grim (JPEG q60 default). Returns image width/height AND logical_width/logical_height, origin_x/origin_y, scale. Multiply image (x, y) by logical_width/width before passing to input_click_at.",
 			InputSchema: schema(map[string]any{
-				"active_window":     boolProp(),
-				"region":            strProp(),
-				"format":            strProp(),
-				"quality":           intProp(),
-				"scale":             numProp(),
-				"output_path":       strProp(),
-				"wait_change":       boolProp(),
-				"change_timeout_ms": intProp(),
+				"active_window":     boolPropD("Capture only the focused Hyprland window (origin_x, origin_y is its logical top-left)"),
+				"region":            strPropD("Explicit grim region 'x,y wxh' in logical coordinates"),
+				"format":            strPropD("Image format: jpeg (default) or png"),
+				"quality":           intPropD("JPEG quality 1-100 (default 60)"),
+				"scale":             numPropD("Downscale factor (e.g. 0.5); always convert image coords using logical_width/width"),
+				"output_path":       strPropD("Optional file path to save the captured image"),
+				"wait_change":       boolPropD("Wait until screen content changes before returning"),
+				"change_timeout_ms": intPropD("Timeout in ms when wait_change=true"),
 			}),
 		},
 		{Name: "clipboard_get", Description: "Read Wayland clipboard via wl-paste", InputSchema: schema(map[string]any{})},
-		{Name: "clipboard_set", Description: "Write Wayland clipboard via wl-copy", InputSchema: schema(map[string]any{"text": strProp()}, "text")},
-		{Name: "cdp_targets", Description: "List Chrome CDP targets", InputSchema: schema(map[string]any{"base_url": strProp(), "verbose": boolProp()})},
-		{Name: "cdp_navigate", Description: "Navigate CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp(), "url": strProp()}, "url")},
-		{Name: "cdp_eval", Description: "Eval JS in CDP target", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp(), "expression": strProp()}, "expression")},
-		{Name: "cdp_dom_summary", Description: "Summarize visible DOM controls", InputSchema: schema(map[string]any{"ws_url": strProp(), "target_id": strProp(), "base_url": strProp()})},
+		{Name: "clipboard_set", Description: "Write Wayland clipboard via wl-copy", InputSchema: schema(map[string]any{"text": strPropD("Text to write to clipboard")}, "text")},
+		{
+			Name:        "cdp_targets",
+			Description: "List Chrome CDP targets",
+			InputSchema: schema(map[string]any{
+				"base_url": strPropD("CDP HTTP endpoint (default http://127.0.0.1:9222)"),
+				"verbose":  boolPropD("Return full target fields"),
+			}),
+		},
+		{
+			Name:        "cdp_navigate",
+			Description: "Navigate CDP target to a URL",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"url":       strPropD("Destination URL"),
+			}, "url"),
+		},
+		{
+			Name:        "cdp_eval",
+			Description: "Evaluate JavaScript expression in CDP target",
+			InputSchema: schema(map[string]any{
+				"ws_url":     strPropD("Explicit target WebSocket URL"),
+				"target_id":  strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":   strPropD("CDP HTTP endpoint"),
+				"expression": strPropD("JavaScript expression to evaluate"),
+			}, "expression"),
+		},
+		{
+			Name:        "cdp_dom_summary",
+			Description: "Summarize visible DOM controls in viewport. Returns selector, viewport (x, y, w, h), and chrome_top. Pass selector or (x, y) to cdp_click, or add chrome_top to y for input_click_at.",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+			}),
+		},
+		{
+			Name:        "cdp_click",
+			Description: "Click a visible web element in 1 call by CSS selector or viewport (x, y) without opening a new tab",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"selector":  strPropD("CSS selector of element to click (preferred when available from cdp_dom_summary)"),
+				"x":         numPropD("Viewport X coordinate in CSS pixels (used when selector is omitted)"),
+				"y":         numPropD("Viewport Y coordinate in CSS pixels (used when selector is omitted)"),
+				"button":    strPropD("Mouse button: left (default), right, middle"),
+			}),
+		},
 		{
 			Name:        "cdp_screenshot",
-			Description: "Capture JPEG/PNG screenshot",
+			Description: "Capture JPEG/PNG screenshot via CDP",
 			InputSchema: schema(map[string]any{
-				"ws_url":    strProp(),
-				"target_id": strProp(),
-				"base_url":  strProp(),
-				"format":    strProp(),
-				"quality":   intProp(),
-				"scale":     numProp(),
-				"clip":      map[string]any{"type": "object"},
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"format":    strPropD("Image format: jpeg (default), png, webp"),
+				"quality":   intPropD("Compression quality 0-100"),
+				"scale":     numPropD("Viewport scale factor"),
+				"clip":      map[string]any{"type": "object", "description": "Optional ViewportClip {x, y, width, height, scale}"},
 			}),
 		},
 	}
