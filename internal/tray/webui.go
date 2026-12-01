@@ -145,6 +145,8 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 			c.AllowUinput = incoming.AllowUinput
 			c.AllowCDP = incoming.AllowCDP
 			c.AllowScreen = incoming.AllowScreen
+			c.AllowConcurrent = incoming.AllowConcurrent
+			c.InputSpeed = incoming.InputSpeed
 			c.ExecDenyPatterns = incoming.ExecDenyPatterns
 			c.PathDenyPatterns = incoming.PathDenyPatterns
 			c.WindowDenyPatterns = incoming.WindowDenyPatterns
@@ -263,6 +265,7 @@ const webUIHTML = `<!DOCTYPE html>
       <label class="toggle"><input type="checkbox" id="allow_uinput"> Allow Input (uinput)</label>
       <label class="toggle"><input type="checkbox" id="allow_cdp"> Allow Browser (CDP)</label>
       <label class="toggle"><input type="checkbox" id="allow_screen"> Allow Screen Capture</label>
+      <label class="toggle"><input type="checkbox" id="allow_concurrent"> Allow Concurrent Workers</label>
     </div>
   </div>
 
@@ -277,10 +280,11 @@ const webUIHTML = `<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h2>Output Limits</h2>
+    <h2>Output &amp; Input Limits</h2>
     <div class="grid2">
       <div><span class="field-label">Max Output Bytes</span><input type="number" id="max_output_bytes" min="128"></div>
       <div><span class="field-label">Max Output Lines</span><input type="number" id="max_output_lines" min="10"></div>
+      <div><span class="field-label">Input Speed Multiplier (0.25 - 10.0)</span><input type="number" id="input_speed" min="0.25" max="10" step="0.25"></div>
     </div>
   </div>
 
@@ -303,7 +307,7 @@ const lines = id => document.getElementById(id).value.split('\n').map(s => s.tri
 const setLines = (id, arr) => document.getElementById(id).value = (arr || []).join('\n');
 
 function applyCfg(c) {
-  ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen'].forEach(k => {
+  ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen','allow_concurrent'].forEach(k => {
     document.getElementById(k).checked = !!c[k];
   });
   setLines('exec_deny_patterns', c.exec_deny_patterns);
@@ -312,6 +316,7 @@ function applyCfg(c) {
   setLines('cdp_deny_patterns', c.cdp_deny_patterns);
   document.getElementById('max_output_bytes').value = c.max_output_bytes || 4096;
   document.getElementById('max_output_lines').value = c.max_output_lines || 100;
+  document.getElementById('input_speed').value = c.input_speed || 1.0;
 }
 
 async function loadCfg() {
@@ -328,12 +333,14 @@ async function saveCfg() {
     allow_uinput: document.getElementById('allow_uinput').checked,
     allow_cdp: document.getElementById('allow_cdp').checked,
     allow_screen: document.getElementById('allow_screen').checked,
+    allow_concurrent: document.getElementById('allow_concurrent').checked,
     exec_deny_patterns: lines('exec_deny_patterns'),
     path_deny_patterns: lines('path_deny_patterns'),
     window_deny_patterns: lines('window_deny_patterns'),
     cdp_deny_patterns: lines('cdp_deny_patterns'),
     max_output_bytes: parseInt(document.getElementById('max_output_bytes').value, 10) || 4096,
-    max_output_lines: parseInt(document.getElementById('max_output_lines').value, 10) || 100
+    max_output_lines: parseInt(document.getElementById('max_output_lines').value, 10) || 100,
+    input_speed: parseFloat(document.getElementById('input_speed').value) || 1.0
   };
   const r = await fetch('/api/config', {method: 'POST', headers: hdrs, body: JSON.stringify(body)});
   const msg = document.getElementById('msg');

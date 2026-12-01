@@ -44,28 +44,36 @@ func TestMCPRoundTripAndPolicy(t *testing.T) {
 	if len(lines) != 7 {
 		t.Fatalf("expected 7 responses, got %d:\n%s", len(lines), out.String())
 	}
+	byID := make(map[string]string, len(lines))
+	for _, line := range lines {
+		var r rpcResponse
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("unmarshal response %q: %v", line, err)
+		}
+		byID[string(r.ID)] = line
+	}
 
 	var initResp rpcResponse
-	if err := json.Unmarshal([]byte(lines[0]), &initResp); err != nil || initResp.Error != nil {
-		t.Fatalf("initialize error: %v, %s", err, lines[0])
+	if err := json.Unmarshal([]byte(byID["1"]), &initResp); err != nil || initResp.Error != nil {
+		t.Fatalf("initialize error: %v, %s", err, byID["1"])
 	}
-	if !strings.Contains(lines[1], `"input_sequence"`) || !strings.Contains(lines[1], `"cdp_dom_summary"`) || !strings.Contains(lines[1], `"screen_capture"`) || !strings.Contains(lines[1], `"clipboard_get"`) {
-		t.Fatalf("tools/list missing new tools: %s", lines[1])
+	if !strings.Contains(byID["2"], `"input_sequence"`) || !strings.Contains(byID["2"], `"cdp_dom_summary"`) || !strings.Contains(byID["2"], `"screen_capture"`) || !strings.Contains(byID["2"], `"clipboard_get"`) {
+		t.Fatalf("tools/list missing new tools: %s", byID["2"])
 	}
-	if !strings.Contains(lines[2], "mcp_ok") {
-		t.Fatalf("exec output missing mcp_ok: %s", lines[2])
+	if !strings.Contains(byID["3"], "mcp_ok") {
+		t.Fatalf("exec output missing mcp_ok: %s", byID["3"])
 	}
-	if !strings.Contains(lines[3], `"isError":true`) || !strings.Contains(lines[3], "policy denied") {
-		t.Fatalf("expected policy denial for sudo rm -rf: %s", lines[3])
+	if !strings.Contains(byID["4"], `"isError":true`) || !strings.Contains(byID["4"], "policy denied") {
+		t.Fatalf("expected policy denial for sudo rm -rf: %s", byID["4"])
 	}
-	if !strings.Contains(lines[4], `\"dry_run\":true`) || !strings.Contains(lines[4], `\"events\":12`) {
-		t.Fatalf("input_sequence dry_run unexpected: %s", lines[4])
+	if !strings.Contains(byID["5"], `\"dry_run\":true`) || !strings.Contains(byID["5"], `\"events\":12`) {
+		t.Fatalf("input_sequence dry_run unexpected: %s", byID["5"])
 	}
-	if !strings.Contains(lines[5], `\"dry_run\":true`) || !strings.Contains(lines[5], `\"events\":61`) {
-		t.Fatalf("input_click_at dry_run unexpected: %s", lines[5])
+	if !strings.Contains(byID["6"], `\"dry_run\":true`) || !strings.Contains(byID["6"], `\"events\":61`) {
+		t.Fatalf("input_click_at dry_run unexpected: %s", byID["6"])
 	}
-	if !strings.Contains(lines[6], `"isError":true`) {
-		t.Fatalf("expected isError:true for unknown tool: %s", lines[6])
+	if !strings.Contains(byID["7"], `"isError":true`) {
+		t.Fatalf("expected isError:true for unknown tool: %s", byID["7"])
 	}
 }
 
@@ -364,5 +372,31 @@ func TestMCPHyprClientsFilterError(t *testing.T) {
 	})
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "parse hypr clients") {
 		t.Fatalf("expected FilterClients error to propagate, got %+v", res)
+	}
+}
+
+func TestMCPConcurrentToolsCall(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+
+	// Send a slower command before a fast command; with AllowConcurrent=true
+	// both run concurrently and both responses are written cleanly.
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exec","arguments":{"command":"sleep","args":["0.15"]}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"input_type","arguments":{"text":"hi","dry_run":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"input_move","arguments":{"dx":10,"dy":5,"dry_run":true}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(reqs), &out); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d: %s", len(lines), out.String())
 	}
 }

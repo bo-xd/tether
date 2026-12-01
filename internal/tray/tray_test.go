@@ -227,39 +227,58 @@ func TestControlSocketInputForwarding(t *testing.T) {
 		t.Fatalf("first ForwardInput failed: handled=%v err=%v", handled, err)
 	}
 
-	srv.uinputMu.Lock()
-	firstDev := srv.uinputDev
+	srv.kbdMu.Lock()
+	firstDev := srv.kbdDev
 	firstEvents := 0
 	if firstDev != nil {
 		firstEvents = len(firstDev.Events)
 	}
-	srv.uinputMu.Unlock()
+	srv.kbdMu.Unlock()
 	if firstDev == nil || firstEvents == 0 {
-		t.Fatalf("expected persistent uinputDev with events after first call, got dev=%v events=%d", firstDev, firstEvents)
+		t.Fatalf("expected persistent kbdDev with events after first call, got dev=%v events=%d", firstDev, firstEvents)
 	}
 
-	// 3. Subsequent input reuses the exact same persistent device.
+	// 3. Subsequent keyboard input reuses kbdDev; pointer input opens ptrDev.
+	handled, err = ForwardInput(context.Background(), sockPath, InputRequest{
+		Kind:   "key",
+		Combo:  "enter",
+		DryRun: true,
+	})
+	if !handled || err != nil {
+		t.Fatalf("second keyboard ForwardInput failed: handled=%v err=%v", handled, err)
+	}
+
+	srv.kbdMu.Lock()
+	secondDev := srv.kbdDev
+	secondEvents := len(secondDev.Events)
+	srv.kbdMu.Unlock()
+	if secondDev != firstDev {
+		t.Fatalf("expected persistent kbdDev to be reused across keyboard calls")
+	}
+	if secondEvents <= firstEvents {
+		t.Fatalf("expected events to accumulate on persistent kbdDev (%d <= %d)", secondEvents, firstEvents)
+	}
+
 	handled, err = ForwardInput(context.Background(), sockPath, InputRequest{
 		Kind:   "click",
 		Button: "left",
 		DryRun: true,
 	})
 	if !handled || err != nil {
-		t.Fatalf("second ForwardInput failed: handled=%v err=%v", handled, err)
+		t.Fatalf("pointer ForwardInput failed: handled=%v err=%v", handled, err)
 	}
-
-	srv.uinputMu.Lock()
-	secondDev := srv.uinputDev
-	secondEvents := len(secondDev.Events)
-	srv.uinputMu.Unlock()
-	if secondDev != firstDev {
-		t.Fatalf("expected persistent uinputDev to be reused across calls")
+	srv.ptrMu.Lock()
+	ptrDev := srv.ptrDev
+	ptrEvents := 0
+	if ptrDev != nil {
+		ptrEvents = len(ptrDev.Events)
 	}
-	if secondEvents <= firstEvents {
-		t.Fatalf("expected events to accumulate on persistent device (%d <= %d)", secondEvents, firstEvents)
+	srv.ptrMu.Unlock()
+	if ptrDev == nil || ptrEvents == 0 {
+		t.Fatalf("expected persistent ptrDev with events after pointer call, got dev=%v events=%d", ptrDev, ptrEvents)
 	}
-	if audited.Load() != 2 {
-		t.Fatalf("expected 2 uinput audit callbacks, got %d", audited.Load())
+	if audited.Load() != 3 {
+		t.Fatalf("expected 3 uinput audit callbacks, got %d", audited.Load())
 	}
 
 	// 4. Policy denial on the tray server returns (true, err) and does not fall back.
@@ -280,15 +299,18 @@ func TestControlSocketInputForwarding(t *testing.T) {
 		t.Fatalf("expected denied uinput audit entry, got %+v", recent)
 	}
 
-	// 5. Closing the server closes and clears the persistent uinput device.
+	// 5. Closing the server closes and clears the persistent uinput devices.
 	if err := srv.Close(); err != nil {
 		t.Fatalf("srv.Close: %v", err)
 	}
-	srv.uinputMu.Lock()
-	closedDev := srv.uinputDev
-	srv.uinputMu.Unlock()
-	if closedDev != nil {
-		t.Fatalf("expected uinputDev to be nil after Close, got %v", closedDev)
+	srv.kbdMu.Lock()
+	closedKbd := srv.kbdDev
+	srv.kbdMu.Unlock()
+	srv.ptrMu.Lock()
+	closedPtr := srv.ptrDev
+	srv.ptrMu.Unlock()
+	if closedKbd != nil || closedPtr != nil {
+		t.Fatalf("expected kbdDev and ptrDev to be nil after Close, got kbd=%v ptr=%v", closedKbd, closedPtr)
 	}
 
 	// 6. Calling handleInput after Close() must not reopen a uinput device.
@@ -296,9 +318,9 @@ func TestControlSocketInputForwarding(t *testing.T) {
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("expected handleInput after Close to fail, got %+v", resp)
 	}
-	srv.uinputMu.Lock()
-	afterCloseDev := srv.uinputDev
-	srv.uinputMu.Unlock()
+	srv.ptrMu.Lock()
+	afterCloseDev := srv.ptrDev
+	srv.ptrMu.Unlock()
 	if afterCloseDev != nil {
 		t.Fatalf("expected uinputDev to remain nil after Close, got %v", afterCloseDev)
 	}

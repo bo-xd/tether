@@ -23,6 +23,8 @@ type Config struct {
 	AllowUinput        bool     `json:"allow_uinput"`
 	AllowCDP           bool     `json:"allow_cdp"`
 	AllowScreen        bool     `json:"allow_screen"`
+	AllowConcurrent    bool     `json:"allow_concurrent"`
+	InputSpeed         float64  `json:"input_speed,omitempty"`
 	ExecDenyPatterns   []string `json:"exec_deny_patterns"`
 	PathDenyPatterns   []string `json:"path_deny_patterns"`
 	WindowDenyPatterns []string `json:"window_deny_patterns"`
@@ -40,9 +42,11 @@ func DefaultConfig() Config {
 		ReadOnly:    false,
 		AllowExec:   true,
 		AllowHypr:   true,
-		AllowUinput: true,
-		AllowCDP:    true,
-		AllowScreen: true,
+		AllowUinput:     true,
+		AllowCDP:        true,
+		AllowScreen:     true,
+		AllowConcurrent: true,
+		InputSpeed:      1.0,
 		ExecDenyPatterns: []string{
 			"rm -rf",
 			"sudo",
@@ -173,6 +177,13 @@ func (m *Manager) applyDefaultsLocked() {
 	}
 	if m.cfg.AuditCapacity <= 0 {
 		m.cfg.AuditCapacity = 100
+	}
+	if m.cfg.InputSpeed <= 0 {
+		m.cfg.InputSpeed = 1.0
+	} else if m.cfg.InputSpeed < 0.25 {
+		m.cfg.InputSpeed = 0.25
+	} else if m.cfg.InputSpeed > 10.0 {
+		m.cfg.InputSpeed = 10.0
 	}
 }
 

@@ -171,3 +171,27 @@ func TestCheckCDPAllowDomains(t *testing.T) {
 		t.Fatal("expected deny pattern to override allow domain")
 	}
 }
+
+func TestConcurrentAndInputSpeedDefaults(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"paused":false}`), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+	mgr, err := LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	cfg := mgr.Config()
+	if !cfg.AllowConcurrent {
+		t.Fatalf("expected AllowConcurrent to default to true on legacy config")
+	}
+	if cfg.InputSpeed != 1.0 {
+		t.Fatalf("expected InputSpeed=1.0, got %v", cfg.InputSpeed)
+	}
+	if err := mgr.Update(func(c *Config) { c.InputSpeed = 50 }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := mgr.Config().InputSpeed; got != 10.0 {
+		t.Fatalf("expected InputSpeed clamped to 10.0, got %v", got)
+	}
+}

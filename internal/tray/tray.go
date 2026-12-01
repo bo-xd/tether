@@ -242,9 +242,24 @@ type ControlServer struct {
 	onAudit  func(tool string, ts time.Time)
 	onReload func()
 
-	uinputMu  sync.Mutex
-	closed    bool
-	uinputDev *uinput.Device
+	kbdMu  sync.Mutex
+	ptrMu  sync.Mutex
+	closed bool
+	kbdDev *uinput.Device
+	ptrDev *uinput.Device
+}
+
+// InputLane classifies an input request into "kbd", "ptr", or "both" so
+// keyboard typing and pointer movement can run concurrently when allowed.
+func InputLane(kind string) string {
+	switch kind {
+	case "type", "key":
+		return "kbd"
+	case "move", "move-abs", "click", "click-at", "scroll":
+		return "ptr"
+	default:
+		return "both"
+	}
 }
 
 // StartControlServer binds a Unix socket at path (removing any stale socket file).
@@ -275,13 +290,19 @@ func (cs *ControlServer) Close() error {
 	err := cs.ln.Close()
 	_ = os.Remove(cs.path)
 
-	cs.uinputMu.Lock()
+	cs.kbdMu.Lock()
+	cs.ptrMu.Lock()
 	cs.closed = true
-	if cs.uinputDev != nil {
-		_ = cs.uinputDev.Close()
-		cs.uinputDev = nil
+	if cs.kbdDev != nil {
+		_ = cs.kbdDev.Close()
+		cs.kbdDev = nil
 	}
-	cs.uinputMu.Unlock()
+	if cs.ptrDev != nil {
+		_ = cs.ptrDev.Close()
+		cs.ptrDev = nil
+	}
+	cs.ptrMu.Unlock()
+	cs.kbdMu.Unlock()
 	return err
 }
 
@@ -400,31 +421,67 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 		}
 	}
 
-	cs.uinputMu.Lock()
-	defer cs.uinputMu.Unlock()
+	concurrent := true
+	inputSpeed := 1.0
+	if cs.mgr != nil {
+		cfg := cs.mgr.Config()
+		concurrent = cfg.AllowConcurrent
+		if cfg.InputSpeed > 0 {
+			inputSpeed = cfg.InputSpeed
+		}
+	}
+
+	lane := InputLane(req.Kind)
+	if !concurrent {
+		lane = "both"
+	}
+
+	var devPtr **uinput.Device
+	var devName string
+	switch lane {
+	case "kbd":
+		cs.kbdMu.Lock()
+		defer cs.kbdMu.Unlock()
+		devPtr = &cs.kbdDev
+		devName = "tether-tray-kbd"
+	case "ptr":
+		cs.ptrMu.Lock()
+		defer cs.ptrMu.Unlock()
+		devPtr = &cs.ptrDev
+		devName = "tether-tray-ptr"
+	default:
+		cs.kbdMu.Lock()
+		cs.ptrMu.Lock()
+		defer cs.ptrMu.Unlock()
+		defer cs.kbdMu.Unlock()
+		devPtr = &cs.ptrDev
+		devName = "tether-tray-ptr"
+	}
 
 	if cs.closed {
 		return ControlResponse{OK: false, Error: "control server closed"}
 	}
 
-	if cs.uinputDev != nil && cs.uinputDev.DryRun != req.DryRun {
-		_ = cs.uinputDev.Close()
-		cs.uinputDev = nil
+	if *devPtr != nil && (*devPtr).DryRun != req.DryRun {
+		_ = (*devPtr).Close()
+		*devPtr = nil
 	}
 
-	if cs.uinputDev == nil {
-		d, err := uinput.OpenVirtualDevice("tether-tray", req.DryRun)
+	if *devPtr == nil {
+		d, err := uinput.OpenVirtualDevice(devName, req.DryRun)
 		if err != nil {
 			cs.recordInputAudit(req.Kind, false, err.Error())
 			return ControlResponse{OK: false, Error: err.Error()}
 		}
-		cs.uinputDev = d
+		*devPtr = d
 	}
+	dev := *devPtr
+	dev.Speed = inputSpeed
 
-	if !req.DryRun {
+	if !req.DryRun && lane != "kbd" {
 		if hc, err := hypr.NewClient(); err == nil {
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
-				cs.uinputDev.SetCursorPos(cx, cy)
+				dev.SetCursorPos(cx, cy)
 			}
 		}
 	}
@@ -434,7 +491,7 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 		return ControlResponse{OK: false, Error: err.Error()}
 	}
 
-	if err := ExecuteInput(cs.uinputDev, *req); err != nil {
+	if err := ExecuteInput(dev, *req); err != nil {
 		cs.recordInputAudit(req.Kind, false, err.Error())
 		return ControlResponse{OK: false, Error: err.Error()}
 	}

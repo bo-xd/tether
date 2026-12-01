@@ -74,16 +74,24 @@ type Server struct {
 	CDPBaseURL string
 	TraySocket string
 
-	uinputMu  sync.Mutex
-	uinputDev *uinput.Device
+	kbdMu  sync.Mutex
+	ptrMu  sync.Mutex
+	kbdDev *uinput.Device
+	ptrDev *uinput.Device
 }
 
 func (s *Server) closeUinput() {
-	s.uinputMu.Lock()
-	defer s.uinputMu.Unlock()
-	if s.uinputDev != nil {
-		_ = s.uinputDev.Close()
-		s.uinputDev = nil
+	s.kbdMu.Lock()
+	s.ptrMu.Lock()
+	defer s.ptrMu.Unlock()
+	defer s.kbdMu.Unlock()
+	if s.kbdDev != nil {
+		_ = s.kbdDev.Close()
+		s.kbdDev = nil
+	}
+	if s.ptrDev != nil {
+		_ = s.ptrDev.Close()
+		s.ptrDev = nil
 	}
 }
 
@@ -112,9 +120,19 @@ func NewServerWithPolicy(pm *policy.Manager) *Server {
 // Serve reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer s.closeUinput()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	enc := json.NewEncoder(w)
+	var encMu sync.Mutex
+
+	writeResp := func(resp rpcResponse) error {
+		encMu.Lock()
+		defer encMu.Unlock()
+		return enc.Encode(resp)
+	}
 
 	for scanner.Scan() {
 		select {
@@ -128,7 +146,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+			_ = writeResp(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
@@ -138,8 +156,17 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
+		if req.Method == "tools/call" && s.policyConfig().AllowConcurrent {
+			wg.Add(1)
+			go func(r rpcRequest) {
+				defer wg.Done()
+				resp := s.handleRequest(ctx, r)
+				_ = writeResp(resp)
+			}(req)
+			continue
+		}
 		resp := s.handleRequest(ctx, req)
-		if err := enc.Encode(resp); err != nil {
+		if err := writeResp(resp); err != nil {
 			return err
 		}
 	}
@@ -383,6 +410,12 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		}
 	}
 
+	cfg := s.policyConfig()
+	inputSpeed := cfg.InputSpeed
+	if inputSpeed <= 0 {
+		inputSpeed = 1.0
+	}
+
 	var dev *uinput.Device
 	if req.DryRun {
 		var err error
@@ -390,26 +423,54 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		if err != nil {
 			return errTool(err)
 		}
+		dev.Speed = inputSpeed
 		defer dev.Close()
 	} else {
-		s.uinputMu.Lock()
-		defer s.uinputMu.Unlock()
-		if s.uinputDev == nil {
-			d, err := uinput.OpenVirtualDevice("tether-mcp", false)
+		lane := tray.InputLane(req.Kind)
+		if !cfg.AllowConcurrent {
+			lane = "both"
+		}
+		var devPtr **uinput.Device
+		var devName string
+		switch lane {
+		case "kbd":
+			s.kbdMu.Lock()
+			defer s.kbdMu.Unlock()
+			devPtr = &s.kbdDev
+			devName = "tether-mcp-kbd"
+		case "ptr":
+			s.ptrMu.Lock()
+			defer s.ptrMu.Unlock()
+			devPtr = &s.ptrDev
+			devName = "tether-mcp-ptr"
+		default:
+			s.kbdMu.Lock()
+			s.ptrMu.Lock()
+			defer s.ptrMu.Unlock()
+			defer s.kbdMu.Unlock()
+			devPtr = &s.ptrDev
+			devName = "tether-mcp-ptr"
+		}
+
+		if *devPtr == nil {
+			d, err := uinput.OpenVirtualDevice(devName, false)
 			if err != nil {
 				return errTool(err)
 			}
-			s.uinputDev = d
+			*devPtr = d
 		}
-		dev = s.uinputDev
+		dev = *devPtr
+		dev.Speed = inputSpeed
 		if hc, err := hypr.NewClient(); err == nil {
 			if req.ExpectWindow != "" {
 				if err := hc.CheckActiveWindowMatches(ctx, req.ExpectWindow); err != nil {
 					return errTool(err)
 				}
 			}
-			if cx, cy, err := hc.CursorPos(ctx); err == nil {
-				dev.SetCursorPos(cx, cy)
+			if lane != "kbd" {
+				if cx, cy, err := hc.CursorPos(ctx); err == nil {
+					dev.SetCursorPos(cx, cy)
+				}
 			}
 		} else if req.ExpectWindow != "" {
 			return errTool(err)
