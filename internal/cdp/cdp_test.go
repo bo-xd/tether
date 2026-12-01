@@ -2,6 +2,7 @@ package cdp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -363,5 +364,74 @@ func TestConnCloseAndReadLoopEdgeCases(t *testing.T) {
 	}
 	if _, err := conn.Call(ctx, "Test.afterClose", nil); err == nil {
 		t.Fatal("expected error calling after Close()")
+	}
+}
+
+func TestDialWSCancelAfterReturnDoesNotExpireConn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		accept := computeAccept(r.Header.Get("Sec-WebSocket-Key"))
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		_ = rw.Flush()
+
+		data, opcode, err := readClientFrame(rw.Reader)
+		if err != nil || opcode != 0x1 {
+			return
+		}
+		_ = writeServerTextFrame(rw, append([]byte("echo:"), data...))
+		_ = rw.Flush()
+	}))
+	defer srv.Close()
+
+	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://")
+	for i := 0; i < 20; i++ {
+		dialCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ws, err := DialWS(dialCtx, wsURL)
+		if err != nil {
+			cancel()
+			t.Fatalf("DialWS iteration %d: %v", i, err)
+		}
+		// Cancel dial context immediately after DialWS returns; the live
+		// connection must not have its deadline expired by a lingering watcher.
+		cancel()
+		time.Sleep(time.Millisecond)
+
+		if err := ws.WriteText([]byte("ping")); err != nil {
+			_ = ws.Close()
+			t.Fatalf("WriteText iteration %d: %v", i, err)
+		}
+		msg, err := ws.ReadMessage()
+		_ = ws.Close()
+		if err != nil {
+			t.Fatalf("ReadMessage iteration %d: %v", i, err)
+		}
+		if string(msg) != "echo:ping" {
+			t.Fatalf("iteration %d: got %q, want %q", i, msg, "echo:ping")
+		}
+	}
+}
+
+func TestReadFrameMaxSize(t *testing.T) {
+	var hdr [10]byte
+	hdr[0] = 0x82 // FIN + Binary
+	hdr[1] = 127  // 64-bit extended payload length
+	binary.BigEndian.PutUint64(hdr[2:10], maxWSFrameSize+1)
+
+	ws := &WSConn{br: bufio.NewReader(bytes.NewReader(hdr[:]))}
+	_, _, _, err := ws.readFrame()
+	if err == nil {
+		t.Fatal("expected error for oversized frame, got nil")
+	}
+	if !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

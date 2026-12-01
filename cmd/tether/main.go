@@ -117,8 +117,13 @@ func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 		return 2
 	}
 	if pm != nil {
-		if err := pm.CheckScreen("a11y", ""); err != nil {
+		class, title := activeWindowMetaCLI(ctx)
+		if err := pm.CheckScreen(class, title); err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
+			return 1
+		}
+		if *app != "" && pm.IsWindowDenied(*app, "") {
+			fmt.Fprintf(stderr, "policy denied (screen): app %q is restricted\n", *app)
 			return 1
 		}
 	}
@@ -133,12 +138,26 @@ func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
+	if pm != nil {
+		nodes = filterDeniedA11yNodes(pm, nodes)
+	}
 	enc := json.NewEncoder(stdout)
 	if err := enc.Encode(nodes); err != nil {
 		fmt.Fprintf(stderr, "%v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func filterDeniedA11yNodes(pm *policy.Manager, nodes []a11y.Node) []a11y.Node {
+	filtered := make([]a11y.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if pm.IsWindowDenied(n.App, n.Name) {
+			continue
+		}
+		filtered = append(filtered, n)
+	}
+	return filtered
 }
 
 func cmdRun(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
@@ -236,9 +255,12 @@ func cmdHypr(ctx context.Context, pm *policy.Manager, args []string, stdout, std
 			return 1
 		}
 		if pm != nil && rest[0] == "clients" {
-			if filtered, fErr := pm.FilterClients(raw); fErr == nil {
-				raw = filtered
+			filtered, fErr := pm.FilterClients(raw)
+			if fErr != nil {
+				fmt.Fprintf(stderr, "%v\n", fErr)
+				return 1
 			}
+			raw = filtered
 		}
 		if pm != nil && rest[0] == "activewindow" {
 			var win struct {
@@ -628,6 +650,16 @@ func cmdCDP(ctx context.Context, pm *policy.Manager, args []string, stdout, stde
 		if err != nil {
 			fmt.Fprintf(stderr, "%v\n", err)
 			return 1
+		}
+		if pm != nil {
+			if err := pm.CheckCDP(rest[0], target.URL, isMut); err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			if target.URL == "" && len(pm.Config().CDPAllowDomains) > 0 {
+				fmt.Fprintf(stderr, "policy denied (cdp): target URL is empty while cdp_allow_domains is active\n")
+				return 1
+			}
 		}
 		if target.WebSocketDebuggerURL == "" {
 			fmt.Fprintf(stderr, "cdp: target %q has no websocket debugger url\n", target.ID)

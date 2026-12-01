@@ -519,18 +519,20 @@ func (c *DBusConn) dispatchMethod(msg *DBusMessage) (string, []any, error) {
 	return h(msg)
 }
 
-func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error) {
+func (c *DBusConn) lookupPropertyProvider(path ObjectPath, iface string) PropertyProvider {
 	c.handlerMu.RLock()
-	ifaces := c.properties[msg.Path]
-	c.handlerMu.RUnlock()
+	defer c.handlerMu.RUnlock()
+	return c.properties[path][iface]
+}
 
+func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error) {
 	switch msg.Member {
 	case "Get":
 		var iface, prop string
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface, &prop); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := ifaces[iface]
+		p := c.lookupPropertyProvider(msg.Path, iface)
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}
@@ -546,7 +548,7 @@ func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error)
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface, &prop, &val); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := ifaces[iface]
+		p := c.lookupPropertyProvider(msg.Path, iface)
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}
@@ -560,7 +562,7 @@ func (c *DBusConn) handlePropertiesCall(msg *DBusMessage) (string, []any, error)
 		if err := UnmarshalBody(msg.Signature, msg.Body, &iface); err != nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.InvalidArgs", Body: []any{err.Error()}}
 		}
-		p := ifaces[iface]
+		p := c.lookupPropertyProvider(msg.Path, iface)
 		if p == nil {
 			return "", nil, &DBusError{Name: "org.freedesktop.DBus.Error.UnknownInterface", Body: []any{iface}}
 		}

@@ -139,7 +139,11 @@ func (t *Tray) Start() error {
 	if err != nil {
 		return err
 	}
-	return t.StartWithConn(conn)
+	if err := t.StartWithConn(conn); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	return nil
 }
 
 // StartWithConn attaches the Tray to an existing DBusConn and registers with StatusNotifierWatcher.
@@ -491,11 +495,20 @@ func (t *Tray) handleMenuEvent(id int32, eventID string) {
 	}
 }
 
+func startAndReap(name string, args ...string) bool {
+	cmd := exec.Command(name, args...)
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return true
+}
+
 func openSettingsFallback(webUIURL string) {
-	if webUIURL != "" {
-		if err := exec.Command("xdg-open", webUIURL).Start(); err == nil {
-			return
-		}
+	if webUIURL != "" && startAndReap("xdg-open", webUIURL) {
+		return
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -503,10 +516,10 @@ func openSettingsFallback(webUIURL string) {
 	}
 	cfgPath := filepath.Join(home, ".config", "tether", "config.json")
 	if editor := os.Getenv("EDITOR"); editor != "" {
-		_ = exec.Command(editor, cfgPath).Start()
+		startAndReap(editor, cfgPath)
 		return
 	}
-	_ = exec.Command("xdg-open", cfgPath).Start()
+	startAndReap("xdg-open", cfgPath)
 }
 
 // --- Menu Tree Construction ---

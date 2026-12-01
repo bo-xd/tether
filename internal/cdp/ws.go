@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const (
+	wsGUID         = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxWSFrameSize = 64 << 20 // 64 MiB
+)
 
 // WSConn is a minimal zero-dependency RFC 6455 WebSocket client connection.
 type WSConn struct {
@@ -52,14 +55,24 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		_ = conn.SetDeadline(deadline)
 	}
 	handshakeDone := make(chan struct{})
-	defer close(handshakeDone)
+	var wg sync.WaitGroup
+	var stopOnce sync.Once
+	stopWatcher := func() {
+		stopOnce.Do(func() {
+			close(handshakeDone)
+		})
+		wg.Wait()
+	}
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		select {
 		case <-ctx.Done():
 			_ = conn.SetDeadline(time.Now())
 		case <-handshakeDone:
 		}
 	}()
+	defer stopWatcher()
 
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
@@ -100,6 +113,7 @@ func DialWS(ctx context.Context, rawURL string) (*WSConn, error) {
 		_ = conn.Close()
 		return nil, errors.New("cdp/ws: invalid Sec-WebSocket-Accept")
 	}
+	stopWatcher()
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -214,6 +228,9 @@ func (w *WSConn) readFrame() (bool, byte, []byte, error) {
 			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(ext[:])
+	}
+	if length > maxWSFrameSize {
+		return false, 0, nil, fmt.Errorf("cdp/ws: frame too large (%d bytes, max %d)", length, maxWSFrameSize)
 	}
 
 	var mask [4]byte

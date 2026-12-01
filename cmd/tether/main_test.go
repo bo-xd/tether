@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"tether/internal/a11y"
 	"tether/internal/policy"
 )
 
@@ -205,5 +208,166 @@ func TestCLICDPTargetsAndVersion(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"id":"p1"`) {
 		t.Fatalf("unexpected cdp targets output: %q", out.String())
+	}
+}
+
+func TestCLICDPTargetURLPolicy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/json/list" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`[
+			{"id":"denied","title":"Bank","type":"page","url":"https://bank.example.com/login","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/denied"},
+			{"id":"unallowed","title":"Evil","type":"page","url":"https://evil.org/phish","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/unallowed"},
+			{"id":"empty","title":"Blank","type":"page","url":"","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/empty"},
+			{"id":"allowed","title":"App","type":"page","url":"https://app.allowed.com/home","webSocketDebuggerUrl":""}
+		]`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	port := u.Port()
+
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := pm.Update(func(c *policy.Config) {
+		c.CDPDenyPatterns = []string{"*bank*"}
+		c.CDPAllowDomains = []string{"allowed.com"}
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "shot.png")
+	cmds := [][]string{
+		{"cdp", "--port", port, "eval"},
+		{"cdp", "--port", port, "dom-summary"},
+		{"cdp", "--port", port, "screenshot"},
+	}
+
+	for _, base := range cmds {
+		for _, targetID := range []string{"denied", "unallowed", "empty"} {
+			args := append([]string{}, base...)
+			args = append(args, targetID)
+			switch base[3] {
+			case "eval":
+				args = append(args, "1+1")
+			case "screenshot":
+				args = append(args, outPath)
+			}
+			var out, errBuf bytes.Buffer
+			code := runCLI(context.Background(), pm, args, strings.NewReader(""), &out, &errBuf)
+			if code != 1 || !strings.Contains(errBuf.String(), "policy denied") {
+				t.Fatalf("%v target=%s: expected policy denied (code 1), got code=%d stderr=%q", base, targetID, code, errBuf.String())
+			}
+		}
+
+		args := append([]string{}, base...)
+		args = append(args, "allowed")
+		switch base[3] {
+		case "eval":
+			args = append(args, "1+1")
+		case "screenshot":
+			args = append(args, outPath)
+		}
+		var out, errBuf bytes.Buffer
+		code := runCLI(context.Background(), pm, args, strings.NewReader(""), &out, &errBuf)
+		if code != 1 || !strings.Contains(errBuf.String(), "no websocket debugger url") {
+			t.Fatalf("%v target=allowed: expected policy pass to ws check, got code=%d stderr=%q", base, code, errBuf.String())
+		}
+	}
+}
+
+func startMockHyprSocketCLI(t *testing.T, handler func(req string) string) {
+	t.Helper()
+	runtimeDir := t.TempDir()
+	sig := "test-sig"
+	sockDir := filepath.Join(runtimeDir, "hypr", sig)
+	if err := os.MkdirAll(sockDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(sockDir, ".socket.sock"))
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Setenv("HYPRLAND_INSTANCE_SIGNATURE", sig)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 256)
+			n, _ := conn.Read(buf)
+			resp := handler(string(buf[:n]))
+			_, _ = conn.Write([]byte(resp))
+			_ = conn.Close()
+		}
+	}()
+}
+
+func TestCLIA11yWindowDenyPolicy(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	if err := pm.Update(func(c *policy.Config) {
+		c.WindowDenyPatterns = []string{"*1password*"}
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	startMockHyprSocketCLI(t, func(req string) string {
+		return `{"class":"1Password","title":"Vault"}`
+	})
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), pm, []string{"a11y"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "policy denied") {
+		t.Fatalf("expected active window policy denial for a11y, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	startMockHyprSocketCLI(t, func(req string) string {
+		return `{"class":"Alacritty","title":"shell"}`
+	})
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), pm, []string{"a11y", "--app", "1Password"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "policy denied") {
+		t.Fatalf("expected --app policy denial for a11y, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	nodes := []a11y.Node{
+		{App: "1Password", Role: "frame", Name: "Vault"},
+		{App: "Firefox", Role: "frame", Name: "1Password extension"},
+		{App: "Alacritty", Role: "terminal", Name: "bash"},
+	}
+	filtered := filterDeniedA11yNodes(pm, nodes)
+	if len(filtered) != 1 || filtered[0].App != "Alacritty" {
+		t.Fatalf("unexpected filtered a11y nodes: %+v", filtered)
+	}
+}
+
+func TestCLIHyprClientsFilterError(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	startMockHyprSocketCLI(t, func(req string) string {
+		return `{}`
+	})
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), pm, []string{"hypr", "--verbose", "clients"}, strings.NewReader(""), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "parse hypr clients") {
+		t.Fatalf("expected FilterClients error to propagate, got code=%d stderr=%q", code, errBuf.String())
 	}
 }

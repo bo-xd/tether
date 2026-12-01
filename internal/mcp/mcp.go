@@ -293,9 +293,12 @@ func (s *Server) callHyprQuery(ctx context.Context, name string, rawArgs json.Ra
 	if s.Policy != nil {
 		switch endpoint {
 		case "clients":
-			if filtered, fErr := s.Policy.FilterClients(raw); fErr == nil {
-				raw = filtered
+			filtered, fErr := s.Policy.FilterClients(raw)
+			if fErr != nil {
+				s.pushTrayAudit("hypr", "clients", false, fErr.Error())
+				return errTool(fErr)
 			}
+			raw = filtered
 		case "activewindow":
 			var win struct {
 				Class string `json:"class"`
@@ -480,20 +483,15 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 	}
 
-	if args.WSURL == "" {
-		base := args.BaseURL
-		if base == "" {
-			base = s.CDPBaseURL
-		}
-		target, err := cdp.ResolveTarget(ctx, base, args.TargetID)
-		if err != nil {
-			return errTool(err)
-		}
-		if target.WebSocketDebuggerURL == "" {
-			return errTool(fmt.Errorf("cdp: target %q has no websocket debugger url", target.ID))
-		}
-		args.WSURL = target.WebSocketDebuggerURL
+	base := args.BaseURL
+	if base == "" {
+		base = s.CDPBaseURL
 	}
+	wsURL, err := s.resolveAndCheckCDPTarget(ctx, name, base, args.WSURL, args.TargetID, isMutation)
+	if err != nil {
+		return errTool(err)
+	}
+	args.WSURL = wsURL
 
 	conn, err := cdp.Connect(ctx, args.WSURL)
 	if err != nil {
@@ -544,6 +542,64 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 }
 
+func (s *Server) resolveAndCheckCDPTarget(ctx context.Context, name, base, wsURL, targetID string, isMutation bool) (string, error) {
+	if wsURL == "" {
+		target, err := cdp.ResolveTarget(ctx, base, targetID)
+		if err != nil {
+			return "", err
+		}
+		if s.Policy != nil {
+			if err := s.Policy.CheckCDP(name, target.URL, isMutation); err != nil {
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+			if target.URL == "" && len(s.Policy.Config().CDPAllowDomains) > 0 {
+				err := fmt.Errorf("policy denied (cdp): target URL is empty while cdp_allow_domains is active")
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+		}
+		if target.WebSocketDebuggerURL == "" {
+			return "", fmt.Errorf("cdp: target %q has no websocket debugger url", target.ID)
+		}
+		return target.WebSocketDebuggerURL, nil
+	}
+
+	if s.Policy != nil {
+		cfg := s.Policy.Config()
+		if len(cfg.CDPDenyPatterns) > 0 || len(cfg.CDPAllowDomains) > 0 {
+			targets, err := cdp.ListTargets(ctx, base)
+			if err != nil {
+				err = fmt.Errorf("policy denied (cdp): cannot verify ws_url target while CDP URL rules are active: %w", err)
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+			var matched *cdp.Target
+			for i := range targets {
+				if targets[i].WebSocketDebuggerURL == wsURL {
+					matched = &targets[i]
+					break
+				}
+			}
+			if matched == nil {
+				err := fmt.Errorf("policy denied (cdp): ws_url does not match any known target while CDP URL rules are active")
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+			if err := s.Policy.CheckCDP(name, matched.URL, isMutation); err != nil {
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+			if matched.URL == "" && len(cfg.CDPAllowDomains) > 0 {
+				err := fmt.Errorf("policy denied (cdp): target URL is empty while cdp_allow_domains is active")
+				s.pushTrayAudit("cdp", name, false, err.Error())
+				return "", err
+			}
+		}
+	}
+	return wsURL, nil
+}
+
 func (s *Server) activeWindowMeta(ctx context.Context) (string, string) {
 	c, err := hypr.NewClient()
 	if err != nil {
@@ -587,7 +643,13 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 		return errTool(err)
 	}
 	if s.Policy != nil {
-		if err := s.Policy.CheckScreen("a11y_tree", ""); err != nil {
+		class, title := s.activeWindowMeta(ctx)
+		if err := s.Policy.CheckScreen(class, title); err != nil {
+			s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
+			return errTool(err)
+		}
+		if args.App != "" && s.Policy.IsWindowDenied(args.App, "") {
+			err := fmt.Errorf("policy denied (screen): app %q is restricted", args.App)
 			s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
 			return errTool(err)
 		}
@@ -603,8 +665,22 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 		s.pushTrayAudit("screen", "a11y_tree", false, err.Error())
 		return errTool(err)
 	}
+	if s.Policy != nil {
+		nodes = filterDeniedA11yNodes(s.Policy, nodes)
+	}
 	s.pushTrayAudit("screen", "a11y_tree", true, "")
 	return jsonTool(nodes)
+}
+
+func filterDeniedA11yNodes(pm *policy.Manager, nodes []a11y.Node) []a11y.Node {
+	filtered := make([]a11y.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if pm.IsWindowDenied(n.App, n.Name) {
+			continue
+		}
+		filtered = append(filtered, n)
+	}
+	return filtered
 }
 
 func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage) toolResult {
