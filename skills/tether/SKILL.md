@@ -45,11 +45,12 @@ Notes:
 
 **Never open a new tab (`ctrl+t` / `xdg-open`) or type a URL when the target link/button is already visible on screen.** Click it directly:
 
-1. **Ground once**: Check `hypr_activewindow` / `hypr_clients`.
+1. **Ground once**: Check `hypr_activewindow` / `hypr_clients` and record the starting window's `address` (usually the user's terminal/CLI) before switching focus.
    - If CDP is available: use `cdp_dom_summary` + `cdp_click` (or `cdp_eval`).
    - Otherwise for native/browser UI: use `a11y_tree` (returns global logical `(cx, cy)`) + `input_click_at` (with `active_window: false`), OR take **1** `screen_capture` (`active_window: true`, `scale: 0.5`) and pass coordinates to `input_click_at` using the reported `logical_width`/`logical_height` (never raw `scale: 0.5` pixel coords!).
 2. **Batch same-screen actions**: Execute all clicks/typing on that screen together (`input_sequence` or `&&`-chained `tether input` calls), always passing `--expect-window <substr>` / `expect_window` so `tether` aborts immediately if focus changes. Do **not** re-screenshot between fields on the same view.
 3. **Verify once**: Take **1** `screen_capture` (or check `hypr_activewindow` / `clipboard_get` / `cdp_dom_summary`) after submitting, navigating, or when the UI layout changes.
+4. **Return focus when done**: Once the GUI task is complete, if focus moved away from the starting window, return to it with `hypr_dispatch focuswindow address:<addr>` (or `tether hypr dispatch focuswindow address:<addr>`), unless the user asked to leave focus on the target app.
 
 ## Real Browser Workflow (Portable)
 
