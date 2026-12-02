@@ -65,7 +65,8 @@ Runtime permissions and exclusions live in `~/.config/tether/config.json` (auto-
 - **Denylists**: `window_deny_patterns`, `path_deny_patterns`, `exec_deny_patterns`, and `cdp_deny_patterns` to protect sensitive apps, files, commands, and sites.
 - **Output & input tuning**: `max_output_bytes`, `max_output_lines`, `allow_concurrent`, and `input_speed`.
 
-## Build, Install & Test
+<details>
+<summary><strong>Build, Install &amp; Test</strong></summary>
 
 ```sh
 make build           # builds static binary at bin/tether
@@ -75,7 +76,10 @@ make test            # runs CGO_ENABLED=0 go test -v ./...
 make vet             # runs CGO_ENABLED=0 go vet ./...
 ```
 
-## CLI Examples
+</details>
+
+<details>
+<summary><strong>CLI Examples</strong></summary>
 
 ```sh
 # Run a command (compact output by default, --full-output for untruncated)
@@ -99,3 +103,5 @@ tether a11y --app firefox --role button
 tether cdp --port 9222 targets
 tether cdp --port 9222 dom-summary
 ```
+
+</details>
