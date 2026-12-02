@@ -266,6 +266,9 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "cdp_targets":
 		return s.callCDPTargets(ctx, params.Arguments)
 
+	case "cdp_launch":
+		return s.callCDPLaunch(ctx, params.Arguments)
+
 	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click", "cdp_type", "cdp_press_key", "cdp_scroll", "cdp_wait":
 		return s.callCDPTool(ctx, params.Name, params.Arguments)
 
@@ -685,6 +688,38 @@ func (s *Server) callCDPTargets(ctx context.Context, rawArgs json.RawMessage) to
 	return jsonTool(targets)
 }
 
+func (s *Server) callCDPLaunch(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var opts cdp.LaunchOptions
+	if err := unmarshalOptionalArgs(rawArgs, &opts); err != nil {
+		return errTool(err)
+	}
+	if s.Policy != nil {
+		if err := s.Policy.CheckCDP("cdp_launch", opts.URL, true); err != nil {
+			s.pushTrayAudit("cdp", "launch", false, err.Error())
+			return errTool(err)
+		}
+		if opts.Binary != "" {
+			if err := s.Policy.CheckExec(opts.Binary, ""); err != nil {
+				s.pushTrayAudit("cdp", "launch", false, err.Error())
+				return errTool(err)
+			}
+		}
+		if opts.UserDataDir != "" {
+			if err := s.Policy.CheckExec("", opts.UserDataDir); err != nil {
+				s.pushTrayAudit("cdp", "launch", false, err.Error())
+				return errTool(err)
+			}
+		}
+	}
+	res, err := cdp.LaunchBrowser(ctx, opts)
+	if err != nil {
+		s.pushTrayAudit("cdp", "launch", false, err.Error())
+		return errTool(err)
+	}
+	s.pushTrayAudit("cdp", "launch", true, "")
+	return jsonTool(res)
+}
+
 func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
 	var args struct {
 		WSURL      string            `json:"ws_url"`
@@ -695,6 +730,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		Expression string            `json:"expression"`
 		Selector   string            `json:"selector"`
 		Text       string            `json:"text"`
+		Submit     bool              `json:"submit"`
 		Key        string            `json:"key"`
 		DeltaX     float64           `json:"delta_x"`
 		DeltaY     float64           `json:"delta_y"`
@@ -828,6 +864,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			if err := conn.ClickAt(ctx, *args.X, *args.Y); err != nil {
 				return invalidateOnErr(err)
 			}
+			_ = conn.ShowPageCursor(ctx, *args.X, *args.Y, true)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool("ok")
@@ -838,6 +875,11 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 		} else {
 			if err := conn.TypeText(ctx, args.Text); err != nil {
+				return invalidateOnErr(err)
+			}
+		}
+		if args.Submit {
+			if err := conn.PressKey(ctx, "Enter"); err != nil {
 				return invalidateOnErr(err)
 			}
 		}
@@ -1549,6 +1591,17 @@ func toolDefinitions() []toolDef {
 			}),
 		},
 		{
+			Name:        "cdp_launch",
+			Description: "Launch or attach to a CDP-enabled browser (helium-browser/chrome/chromium) so web tasks run in the background without stealing the user's cursor or keyboard",
+			InputSchema: schema(map[string]any{
+				"port":          intPropD("Remote debugging port (default 9222)"),
+				"binary":        strPropD("Optional browser binary name"),
+				"user_data_dir": strPropD("Optional profile directory (defaults to isolated ~/.config/tether/cdp-profile-<port>)"),
+				"url":           strPropD("Optional initial URL to open"),
+				"headless":      boolPropD("Launch headless (--headless=new) for completely invisible background automation"),
+			}),
+		},
+		{
 			Name:        "cdp_navigate",
 			Description: "Navigate CDP target to a URL (optionally waiting for load/domcontentloaded)",
 			InputSchema: schema(map[string]any{
@@ -1600,6 +1653,7 @@ func toolDefinitions() []toolDef {
 				"base_url":  strPropD("CDP HTTP endpoint"),
 				"text":      strPropD("Text to type or fill"),
 				"selector":  strPropD("Optional CSS selector to focus, clear, and fill"),
+				"submit":    boolPropD("Press Enter after typing/filling"),
 			}, "text"),
 		},
 		{
