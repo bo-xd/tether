@@ -11,8 +11,9 @@ Built with `CGO_ENABLED=0` using only the Go standard library and native OS/kern
 - `input` — Virtual keyboard/mouse via `/dev/uinput` (`type`, `key`, `move`, `move-abs`, `click`, `click-at`, `scroll`, `sequence`, `--active-window`, `--expect-window`, `--dry-run`).
 - `cdp` — Chrome DevTools Protocol over raw WebSocket (`version`, `targets`, `navigate`, `eval`, `dom-summary`, `screenshot`, `--verbose`).
 - `a11y` — Query AT-SPI2 accessibility tree over D-Bus (`--app`, `--role`, `--text`, `--max-depth`, `--max-items`).
-- `mcp` — Policy-enforced stdio JSON-RPC 2.0 MCP server exposing `exec`, `hypr_*`, `input_*` (including batched `input_sequence`), `a11y_tree`, `screen_capture`, `clipboard_*`, and `cdp_*` tools.
-- `tray` — Native D-Bus (`StatusNotifierItem` + `com.canonical.dbusmenu`) system tray, localhost settings WebUI, and `$XDG_RUNTIME_DIR/tether.sock` control daemon.
+- `mcp` — Policy-enforced stdio JSON-RPC 2.0 MCP server exposing `exec`, `hypr_*`, `input_*` (including batched `input_sequence`, `capture_after`), `a11y_tree`/`a11y_act`, `screen_capture`, `clipboard_*`, and `cdp_*` (including pooled WebSockets, `cdp_launch`, `cdp_sequence`) tools.
+- `agent` — Fast in-process autonomous agent loop (`tether agent "<goal>"`) with rolling observation pruning against any OpenAI-compatible API (`TETHER_LLM_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`, `TETHER_LLM_BASE_URL`, `TETHER_LLM_MODEL`).
+- `tray` — Native D-Bus (`StatusNotifierItem` + `com.canonical.dbusmenu`) system tray, live SSE settings WebUI, Wayland click-through cursor overlay, and `$XDG_RUNTIME_DIR/tether.sock` control daemon.
 
 ## Policy & Configuration
 

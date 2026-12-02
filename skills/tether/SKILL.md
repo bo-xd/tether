@@ -5,7 +5,7 @@ description: Control the local Linux/Hyprland laptop, Wayland GUI, clipboard, te
 
 # tether
 
-Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous Linux/Hyprland/Wayland/Chrome control.
+Zero-dependency Go binary (`tether`, installed to `~/.local/bin/tether` via `make install`) for autonomous Linux/Hyprland/Wayland/Chrome control.
 
 ## MCP Setup (Claude Code, Codex CLI, Antigravity `agy`, DeepSeek)
 
@@ -13,7 +13,7 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 {
   "mcpServers": {
     "tether": {
-      "command": "/home/bo/Coding/tether/bin/tether",
+      "command": "tether",
       "args": ["mcp"]
     }
   }
@@ -30,7 +30,7 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 | A11y Tree | `a11y_tree` (`app`, `role`, `text`, `max_depth`, `max_items`), `a11y_act` (`ref`, `action`) | `tether a11y [--app substr] [--role substr] [--text substr] [--max-depth 12] [--max-items 80]` |
 | Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_double_click`, `input_click_at`, `input_drag`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--active-window] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
 | Clipboard | `clipboard_get`, `clipboard_set` | `wl-paste` / `wl-copy` |
-| Chrome CDP | `cdp_targets`, `cdp_navigate` (`wait_until`), `cdp_eval`, `cdp_dom_summary`, `cdp_click`, `cdp_type`, `cdp_press_key`, `cdp_scroll`, `cdp_wait`, `cdp_screenshot` | `tether cdp [--port 9222] <targets\|navigate\|eval\|dom-summary\|screenshot>` |
+| Chrome CDP | `cdp_launch`, `cdp_targets`, `cdp_navigate` (`wait_until`), `cdp_eval`, `cdp_dom_summary`, `cdp_click`, `cdp_type` (`submit`), `cdp_press_key`, `cdp_scroll`, `cdp_wait`, `cdp_sequence`, `cdp_screenshot` | `tether cdp [--port 9222] <targets\|navigate\|eval\|dom-summary\|screenshot>` |
 | Tray Daemon | — | `tether tray` (D-Bus SNI + local settings WebUI + `$XDG_RUNTIME_DIR/tether.sock`) |
 
 Notes:
@@ -41,23 +41,25 @@ Notes:
 - `cdp_dom_summary` & `cdp_click`: Prefer over `cdp_screenshot` for web pages (`cdp_dom_summary` returns visible links/buttons/inputs with `selector`, viewport `(x, y, w, h)` coordinates, and `chrome_top`). Use `cdp_click` with `selector` or viewport `(x, y)` to click web elements in 1 call (or add `chrome_top` if using `input_click_at` with `active_window: true`).
 - `a11y_tree` / `tether a11y`: Query AT-SPI2 over D-Bus for native/browser UI elements with global logical `(cx, cy)` screen coordinates without needing CDP or screenshots.
 
-## Autonomous GUI Loop
+## Autonomous GUI Loop (Continuous & Non-Intrusive)
 
-**Never open a new tab (`ctrl+t` / `xdg-open`) or type a URL when the target link/button is already visible on screen.** Click it directly:
+**Rule 1 — Never hijack the user's mouse or keyboard when background control works:**
+- **Web tasks**: Always prefer **CDP** (`cdp_targets`, and if not running, call `cdp_launch` to start a CDP-enabled browser with its own profile—use `headless: true` for invisible work or `headless: false` when the user wants to watch). Then drive the page with `cdp_navigate(wait_until="load")`, `cdp_dom_summary`, `cdp_click`, `cdp_type`, `cdp_press_key`, `cdp_scroll`, `cdp_wait`, and `cdp_screenshot`. **CDP never touches `/dev/uinput`, never moves the user's physical cursor, and never steals window focus**, so the user can keep working uninterrupted.
+- **Native desktop apps**: Prefer `a11y_tree` + `a11y_act` (`click`/`focus`) before falling back to `/dev/uinput`.
 
+**Rule 2 — When `/dev/uinput` is required, use single-turn `act → settle → observe`:**
 1. **Ground once**: Check `hypr_activewindow` / `hypr_clients` and record the starting window's `address` (usually the user's terminal/CLI) before switching focus.
-   - If CDP is available: use `cdp_dom_summary` + `cdp_click` (or `cdp_eval`).
-   - Otherwise for native/browser UI: use `a11y_tree` (returns global logical `(cx, cy)`) + `input_click_at` (with `active_window: false`), OR take **1** `screen_capture` (`active_window: true`, `scale: 0.5`) and pass coordinates to `input_click_at` using the reported `logical_width`/`logical_height` (never raw `scale: 0.5` pixel coords!).
-2. **Batch same-screen actions**: Execute all clicks/typing on that screen together (`input_sequence` or `&&`-chained `tether input` calls), always passing `--expect-window <substr>` / `expect_window` so `tether` aborts immediately if focus changes. Do **not** re-screenshot between fields on the same view.
-3. **Verify once**: Take **1** `screen_capture` (or check `hypr_activewindow` / `clipboard_get` / `cdp_dom_summary`) after submitting, navigating, or when the UI layout changes.
-4. **Return focus when done**: Once the GUI task is complete, if focus moved away from the starting window, return to it with `hypr_dispatch focuswindow address:<addr>` (or `tether hypr dispatch focuswindow address:<addr>`), unless the user asked to leave focus on the target app.
+   - Use `a11y_tree` (returns `ref` IDs like `e1` and global logical `(cx, cy)`) or **1** `screen_capture` (`active_window: true`, `scale: 0.5`).
+2. **Batch + capture in ONE call**: Use `input_sequence` (or `input_click_at`) with `fast: true`, `expect_window: "<substr>"`, `capture_after: true`, `wait_change: true`, and `capture_scale: 0.5`. `tether` acts, waits for the UI/pixels to change (no blind `sleep`s!), and returns the new screenshot in the **same** tool call.
+   - Pass `coord_space: "screen_capture"` (using coords directly from the last `screen_capture`) or `ref: "e1"` (from `a11y_tree`) so `tether` handles all coordinate scaling.
+3. **Return focus when done**: Once the GUI task is complete, if focus moved away from the starting window, return to it with `hypr_dispatch focuswindow address:<addr>` (or `tether hypr dispatch focuswindow address:<addr>`), unless the user asked to leave focus on the target app.
 
-## Real Browser Workflow (Portable)
+## Browser Workflow (Background-Safe)
 
-- Prefer the user's real, logged-in browser over a fresh isolated profile (`--user-data-dir=/tmp/...`), unless the user asks for an isolated session.
-- Never hardcode browser binary names or launcher keybinds:
-  1. Check `cdp_targets` first; if CDP is active on their running browser, use `cdp_dom_summary` + `cdp_click` (or `cdp_eval`) directly.
-  2. Otherwise, check `hypr_clients` for an existing browser window and focus it (`hypr_dispatch focuswindow address:<addr>`), then interact with visible elements via `a11y_tree` + `input_click_at` or `screen_capture` + `input_click_at`. Only use `hypr_dispatch exec "xdg-open <url>"` to open a **brand-new URL not already on screen**.
+1. Check `cdp_targets` first; if CDP is already active, use `cdp_*` tools directly (`cdp_navigate` with `wait_until: "load"`, `cdp_dom_summary`, `cdp_type`, `cdp_click`, `cdp_wait`).
+2. If no CDP endpoint is listening:
+   - Call `cdp_launch` (spawns `helium-browser`/`chromium` with `--remote-debugging-port=9222` and an isolated `~/.config/tether/cdp-profile-9222` so it never collides with the user's active browser or steals their cursor/keyboard).
+   - Only fall back to `hypr_clients` + `uinput` if the user explicitly asks to act inside an existing non-CDP window.
 
 ## Policy & Safety
 

@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"tether/internal/a11y"
+	"tether/internal/agent"
 	"tether/internal/cdp"
 	"tether/internal/hypr"
 	"tether/internal/mcp"
@@ -70,6 +71,8 @@ func runCLI(ctx context.Context, pm *policy.Manager, args []string, stdin io.Rea
 			return 1
 		}
 		return 0
+	case "agent":
+		return cmdAgent(ctx, pm, args[1:], stdout, stderr)
 	case "a11y":
 		return cmdA11y(ctx, pm, args[1:], stdout, stderr)
 	case "tray":
@@ -99,10 +102,56 @@ Commands:
   cdp     Chrome DevTools Protocol (--port 9222, --verbose, version, targets, navigate, eval, dom-summary, screenshot)
   a11y    Query AT-SPI2 accessibility tree (--app substr, --role substr, --text substr, --max-depth 12, --max-items 80)
   mcp     Start stdio JSON-RPC 2.0 MCP server (policy-enforced)
+  agent   Run fast in-process autonomous agent loop (--model, --base-url, --max-steps, <goal...>)
   tray    Start system tray + local settings WebUI + control socket daemon
   version Print version
   help    Show this help
 `)
+}
+
+func cmdAgent(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	baseURL := fs.String("base-url", "", "OpenAI-compatible API base URL (or TETHER_LLM_BASE_URL)")
+	apiKey := fs.String("api-key", "", "API key (or TETHER_LLM_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY)")
+	model := fs.String("model", "", "Model name (or TETHER_LLM_MODEL)")
+	maxSteps := fs.Int("max-steps", 25, "Maximum agent loop steps")
+	cdpPort := fs.Int("cdp-port", 9222, "Chrome CDP port")
+	quiet := fs.Bool("quiet", false, "Suppress per-step progress logs")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	goal := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if goal == "" {
+		fmt.Fprintln(stderr, "agent: missing goal")
+		return 2
+	}
+
+	srv := mcp.NewServerWithPolicy(pm)
+	if *cdpPort > 0 {
+		srv.CDPBaseURL = fmt.Sprintf("http://127.0.0.1:%d", *cdpPort)
+	}
+	defer srv.Close()
+
+	var logW io.Writer = stderr
+	if *quiet {
+		logW = nil
+	}
+	out, err := agent.Run(ctx, srv, agent.Config{
+		BaseURL:  *baseURL,
+		APIKey:   *apiKey,
+		Model:    *model,
+		MaxSteps: *maxSteps,
+		Log:      logW,
+	}, goal)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent error: %v\n", err)
+		return 1
+	}
+	if out != "" {
+		fmt.Fprintln(stdout, out)
+	}
+	return 0
 }
 
 func cmdA11y(ctx context.Context, pm *policy.Manager, args []string, stdout, stderr io.Writer) int {

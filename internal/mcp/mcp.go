@@ -118,6 +118,43 @@ func (s *Server) closeAll() {
 	}
 }
 
+// Close releases all pooled CDP connections, uinput devices, and overlays.
+func (s *Server) Close() {
+	s.closeAll()
+}
+
+// OpenAITools returns the server's tool definitions formatted for OpenAI-compatible chat/completions APIs.
+func (s *Server) OpenAITools() []map[string]any {
+	defs := toolDefinitions()
+	out := make([]map[string]any, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        d.Name,
+				"description": d.Description,
+				"parameters":  d.InputSchema,
+			},
+		})
+	}
+	return out
+}
+
+// CallToolDirect invokes a tether tool in-process with full policy enforcement.
+func (s *Server) CallToolDirect(ctx context.Context, name string, args json.RawMessage) (text, imageB64, mime string, isErr bool) {
+	res := s.callTool(ctx, toolCallParams{Name: name, Arguments: args})
+	var texts []string
+	for _, c := range res.Content {
+		switch c.Type {
+		case "text":
+			texts = append(texts, c.Text)
+		case "image":
+			imageB64 = c.Data
+			mime = c.MimeType
+		}
+	}
+	return strings.Join(texts, "\n"), imageB64, mime, res.IsError
+}
 // NewServer creates an MCP server backed by ~/.config/tether/config.json.
 func NewServer() (*Server, error) {
 	pm, err := policy.LoadOrCreate("")
@@ -269,7 +306,7 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "cdp_launch":
 		return s.callCDPLaunch(ctx, params.Arguments)
 
-	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click", "cdp_type", "cdp_press_key", "cdp_scroll", "cdp_wait":
+	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click", "cdp_type", "cdp_press_key", "cdp_scroll", "cdp_wait", "cdp_sequence":
 		return s.callCDPTool(ctx, params.Name, params.Arguments)
 
 	default:
@@ -735,6 +772,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		DeltaX     float64           `json:"delta_x"`
 		DeltaY     float64           `json:"delta_y"`
 		TimeoutMs  int               `json:"timeout_ms"`
+		Steps      []cdp.SequenceStep `json:"steps"`
 		X          *float64          `json:"x"`
 		Y          *float64          `json:"y"`
 		Button     string            `json:"button"`
@@ -771,10 +809,14 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		if strings.TrimSpace(args.Selector) == "" && strings.TrimSpace(args.Expression) == "" {
 			return errTool(fmt.Errorf("cdp_wait requires selector or expression"))
 		}
+	case "cdp_sequence":
+		if len(args.Steps) == 0 {
+			return errTool(fmt.Errorf("cdp_sequence: steps is required"))
+		}
 	}
 
 	isMutation := name == "cdp_navigate" || name == "cdp_eval" || name == "cdp_click" ||
-		name == "cdp_type" || name == "cdp_press_key" || name == "cdp_scroll"
+		name == "cdp_type" || name == "cdp_press_key" || name == "cdp_scroll" || name == "cdp_sequence"
 	if s.Policy != nil {
 		if err := s.Policy.CheckCDP(name, args.URL, isMutation); err != nil {
 			s.pushTrayAudit("cdp", name, false, err.Error())
@@ -909,6 +951,22 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			err = conn.WaitForFunction(ctx, args.Expression, timeout)
 		}
 		if err != nil {
+			return invalidateOnErr(err)
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
+	case "cdp_sequence":
+		if s.Policy != nil {
+			for _, st := range args.Steps {
+				if strings.EqualFold(strings.TrimSpace(st.Action), "navigate") && st.URL != "" {
+					if err := s.Policy.CheckCDP("cdp_navigate", st.URL, true); err != nil {
+						s.pushTrayAudit("cdp", name, false, err.Error())
+						return errTool(err)
+					}
+				}
+			}
+		}
+		if err := conn.ExecuteSequence(ctx, args.Steps); err != nil {
 			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
@@ -1688,6 +1746,39 @@ func toolDefinitions() []toolDef {
 				"expression": strPropD("JS predicate expression to wait for"),
 				"timeout_ms": intPropD("Timeout in milliseconds (default 5000)"),
 			}),
+		},
+		{
+			Name:        "cdp_sequence",
+			Description: "Run a batch of CDP steps (navigate, wait, click, type, press_key, scroll, eval, sleep_ms) in one continuous call",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"steps": map[string]any{
+					"type":        "array",
+					"description": "Ordered list of CDP steps",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"action":     strPropD("Step action: navigate, wait, click, type, press_key, scroll, eval, sleep_ms"),
+							"url":        strPropD("URL for navigate"),
+							"wait_until": strPropD("load, domcontentloaded, or none (for navigate)"),
+							"selector":   strPropD("CSS selector (for wait, click, type)"),
+							"expression": strPropD("JS expression (for wait, eval)"),
+							"text":       strPropD("Text to type/fill (for type)"),
+							"submit":     boolPropD("Press Enter after typing (for type)"),
+							"key":        strPropD("Key name (for press_key)"),
+							"x":          numPropD("Viewport X (for click without selector)"),
+							"y":          numPropD("Viewport Y (for click without selector)"),
+							"delta_x":    numPropD("Horizontal scroll delta"),
+							"delta_y":    numPropD("Vertical scroll delta"),
+							"timeout_ms": intPropD("Wait timeout in ms"),
+							"sleep_ms":   intPropD("Sleep duration in ms"),
+						},
+						"required": []string{"action"},
+					},
+				},
+			}, "steps"),
 		},
 		{
 			Name:        "cdp_screenshot",

@@ -1000,6 +1000,111 @@ func (c *Conn) Scroll(ctx context.Context, deltaX, deltaY float64) error {
 	return err
 }
 
+// SequenceStep represents one step in a batched CDP macro.
+type SequenceStep struct {
+	Action     string  `json:"action"` // navigate, wait, click, type, press_key, scroll, eval, sleep_ms
+	URL        string  `json:"url,omitempty"`
+	WaitUntil  string  `json:"wait_until,omitempty"`
+	Selector   string  `json:"selector,omitempty"`
+	Expression string  `json:"expression,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	Submit     bool    `json:"submit,omitempty"`
+	Key        string  `json:"key,omitempty"`
+	X          float64 `json:"x,omitempty"`
+	Y          float64 `json:"y,omitempty"`
+	DeltaX     float64 `json:"delta_x,omitempty"`
+	DeltaY     float64 `json:"delta_y,omitempty"`
+	TimeoutMs  int     `json:"timeout_ms,omitempty"`
+	SleepMs    int     `json:"sleep_ms,omitempty"`
+}
+
+// ExecuteSequence runs a sequence of CDP steps over the same persistent connection.
+func (c *Conn) ExecuteSequence(ctx context.Context, steps []SequenceStep) error {
+	for i, s := range steps {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		act := strings.ToLower(strings.TrimSpace(s.Action))
+		switch act {
+		case "navigate":
+			if strings.TrimSpace(s.URL) == "" {
+				return fmt.Errorf("cdp: step %d (navigate): url is required", i)
+			}
+			wu := s.WaitUntil
+			if wu == "" {
+				wu = "load"
+			}
+			if _, err := c.NavigateWait(ctx, s.URL, wu); err != nil {
+				return fmt.Errorf("cdp: step %d (navigate): %w", i, err)
+			}
+		case "wait":
+			timeout := 5 * time.Second
+			if s.TimeoutMs > 0 {
+				timeout = time.Duration(s.TimeoutMs) * time.Millisecond
+			}
+			if strings.TrimSpace(s.Selector) != "" {
+				if err := c.WaitForSelector(ctx, s.Selector, timeout); err != nil {
+					return fmt.Errorf("cdp: step %d (wait): %w", i, err)
+				}
+			} else if strings.TrimSpace(s.Expression) != "" {
+				if err := c.WaitForFunction(ctx, s.Expression, timeout); err != nil {
+					return fmt.Errorf("cdp: step %d (wait): %w", i, err)
+				}
+			} else {
+				return fmt.Errorf("cdp: step %d (wait): selector or expression is required", i)
+			}
+		case "click":
+			if strings.TrimSpace(s.Selector) != "" {
+				if err := c.ClickSelector(ctx, s.Selector); err != nil {
+					return fmt.Errorf("cdp: step %d (click): %w", i, err)
+				}
+			} else {
+				if err := c.ClickAt(ctx, s.X, s.Y); err != nil {
+					return fmt.Errorf("cdp: step %d (click): %w", i, err)
+				}
+			}
+		case "type":
+			if strings.TrimSpace(s.Selector) != "" {
+				if err := c.FillSelector(ctx, s.Selector, s.Text); err != nil {
+					return fmt.Errorf("cdp: step %d (type): %w", i, err)
+				}
+			} else {
+				if err := c.TypeText(ctx, s.Text); err != nil {
+					return fmt.Errorf("cdp: step %d (type): %w", i, err)
+				}
+			}
+			if s.Submit {
+				if err := c.PressKey(ctx, "Enter"); err != nil {
+					return fmt.Errorf("cdp: step %d (type submit): %w", i, err)
+				}
+			}
+		case "press_key":
+			if err := c.PressKey(ctx, s.Key); err != nil {
+				return fmt.Errorf("cdp: step %d (press_key): %w", i, err)
+			}
+		case "scroll":
+			if err := c.Scroll(ctx, s.DeltaX, s.DeltaY); err != nil {
+				return fmt.Errorf("cdp: step %d (scroll): %w", i, err)
+			}
+		case "eval":
+			if _, err := c.Evaluate(ctx, s.Expression); err != nil {
+				return fmt.Errorf("cdp: step %d (eval): %w", i, err)
+			}
+		case "sleep_ms":
+			if s.SleepMs > 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Duration(s.SleepMs) * time.Millisecond):
+				}
+			}
+		default:
+			return fmt.Errorf("cdp: step %d: unknown action %q", i, s.Action)
+		}
+	}
+	return nil
+}
+
 // Close closes the CDP WebSocket connection.
 func (c *Conn) Close() error {
 	if c == nil || c.ws == nil {
