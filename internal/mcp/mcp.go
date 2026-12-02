@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"tether/internal/a11y"
 	"tether/internal/cdp"
 	"tether/internal/hypr"
+	"tether/internal/overlay"
 	"tether/internal/policy"
 	"tether/internal/runner"
 	"tether/internal/screen"
@@ -76,6 +79,17 @@ type Server struct {
 	ptrMu  sync.Mutex
 	kbdDev *uinput.Device
 	ptrDev *uinput.Device
+
+	cdpPool *cdp.Pool
+
+	refsMu   sync.Mutex
+	a11yRefs map[string]a11y.Node
+
+	lastScreenMu sync.Mutex
+	lastScreen   *screen.Result
+
+	cursorOv  *overlay.Cursor
+	cursorTry bool
 }
 
 func (s *Server) closeUinput() {
@@ -93,6 +107,17 @@ func (s *Server) closeUinput() {
 	}
 }
 
+func (s *Server) closeAll() {
+	s.closeUinput()
+	if s.cursorOv != nil {
+		_ = s.cursorOv.Close()
+		s.cursorOv = nil
+	}
+	if s.cdpPool != nil {
+		_ = s.cdpPool.CloseAll()
+	}
+}
+
 // NewServer creates an MCP server backed by ~/.config/tether/config.json.
 func NewServer() (*Server, error) {
 	pm, err := policy.LoadOrCreate("")
@@ -104,16 +129,22 @@ func NewServer() (*Server, error) {
 
 // NewServerWithPolicy creates an MCP server using the provided policy.Manager.
 func NewServerWithPolicy(pm *policy.Manager) *Server {
+	sock := tray.DefaultSocketPath()
+	if envSock, ok := os.LookupEnv("TETHER_SOCKET"); ok {
+		sock = envSock
+	}
 	return &Server{
 		Policy:     pm,
 		CDPBaseURL: "http://127.0.0.1:9222",
-		TraySocket: tray.DefaultSocketPath(),
+		TraySocket: sock,
+		cdpPool:    cdp.NewPool(),
+		a11yRefs:   make(map[string]a11y.Node),
 	}
 }
 
 // Serve reads newline-delimited JSON-RPC 2.0 requests from r and writes responses to w.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	defer s.closeUinput()
+	defer s.closeAll()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -217,7 +248,7 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "hypr_dispatch":
 		return s.callHyprDispatch(ctx, params.Arguments)
 
-	case "input_type", "input_key", "input_move", "input_click", "input_click_at", "input_scroll", "input_sequence":
+	case "input_type", "input_key", "input_move", "input_click", "input_double_click", "input_click_at", "input_drag", "input_scroll", "input_sequence":
 		return s.callInputTool(ctx, params.Name, params.Arguments)
 
 	case "screen_capture":
@@ -226,13 +257,16 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 	case "a11y_tree":
 		return s.callA11yTree(ctx, params.Arguments)
 
+	case "a11y_act":
+		return s.callA11yAct(ctx, params.Arguments)
+
 	case "clipboard_get", "clipboard_set":
 		return s.callClipboard(ctx, params.Name, params.Arguments)
 
 	case "cdp_targets":
 		return s.callCDPTargets(ctx, params.Arguments)
 
-	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click":
+	case "cdp_navigate", "cdp_eval", "cdp_screenshot", "cdp_dom_summary", "cdp_click", "cdp_type", "cdp_press_key", "cdp_scroll", "cdp_wait":
 		return s.callCDPTool(ctx, params.Name, params.Arguments)
 
 	default:
@@ -366,11 +400,94 @@ func (s *Server) callHyprDispatch(ctx context.Context, rawArgs json.RawMessage) 
 	return okTool("ok")
 }
 
-func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
-	var req tray.InputRequest
-	if err := unmarshalOptionalArgs(rawArgs, &req); err != nil {
+type captureAfterOpts struct {
+	CaptureAfter        bool    `json:"capture_after"`
+	WaitChange          bool    `json:"wait_change"`
+	ChangeTimeoutMs     int     `json:"change_timeout_ms"`
+	SettleMs            int     `json:"settle_ms"`
+	CaptureScale        float64 `json:"capture_scale"`
+	CaptureActiveWindow *bool   `json:"capture_active_window"`
+}
+
+func (s *Server) finishInputResult(ctx context.Context, req tray.InputRequest, dryRun bool, events int, capOpts captureAfterOpts) toolResult {
+	if dryRun {
+		return jsonTool(map[string]any{"dry_run": true, "events": events})
+	}
+	if !capOpts.CaptureAfter {
+		return okTool("ok")
+	}
+	if s.Policy != nil {
+		class, title := s.activeWindowMeta(ctx)
+		if err := s.Policy.CheckScreen(class, title); err != nil {
+			return errTool(err)
+		}
+	}
+	settle := capOpts.SettleMs
+	if settle <= 0 && !capOpts.WaitChange {
+		settle = 80
+	}
+	if settle > 0 {
+		select {
+		case <-ctx.Done():
+			return errTool(ctx.Err())
+		case <-time.After(time.Duration(settle) * time.Millisecond):
+		}
+	}
+	scale := capOpts.CaptureScale
+	if scale <= 0 {
+		scale = 0.5
+	}
+	activeWin := req.ActiveWindow
+	if capOpts.CaptureActiveWindow != nil {
+		activeWin = *capOpts.CaptureActiveWindow
+	}
+	res, err := screen.Capture(ctx, screen.Options{
+		ActiveWindow:    activeWin,
+		Format:          "jpeg",
+		Quality:         60,
+		Scale:           scale,
+		WaitChange:      capOpts.WaitChange,
+		ChangeTimeoutMs: capOpts.ChangeTimeoutMs,
+	})
+	if err != nil {
 		return errTool(err)
 	}
+	s.setLastScreen(res)
+	metaMap := map[string]any{
+		"status":   "ok",
+		"format":   res.Format,
+		"width":    res.Width,
+		"height":   res.Height,
+		"origin_x": res.OriginX,
+		"origin_y": res.OriginY,
+		"bytes":    res.Bytes,
+		"scale":    res.Scale,
+	}
+	if res.LogicalWidth > 0 {
+		metaMap["logical_width"] = res.LogicalWidth
+	}
+	if res.LogicalHeight > 0 {
+		metaMap["logical_height"] = res.LogicalHeight
+	}
+	meta, _ := json.Marshal(metaMap)
+	b64 := res.Base64
+	if b64 == "" && len(res.Data) > 0 {
+		b64 = base64.StdEncoding.EncodeToString(res.Data)
+	}
+	return imageTool(string(meta), b64, "image/"+res.Format)
+}
+
+func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.RawMessage) toolResult {
+	var wrapper struct {
+		tray.InputRequest
+		Ref        string `json:"ref"`
+		CoordSpace string `json:"coord_space"`
+		captureAfterOpts
+	}
+	if err := unmarshalOptionalArgs(rawArgs, &wrapper); err != nil {
+		return errTool(err)
+	}
+	req := wrapper.InputRequest
 	switch name {
 	case "input_type":
 		req.Kind = "type"
@@ -380,14 +497,49 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		req.Kind = "move"
 	case "input_click":
 		req.Kind = "click"
+	case "input_double_click":
+		req.Kind = "double-click"
 	case "input_click_at":
 		req.Kind = "click-at"
+	case "input_drag":
+		req.Kind = "drag"
 	case "input_scroll":
 		req.Kind = "scroll"
 	case "input_sequence":
 		req.Kind = "sequence"
 	default:
 		return errTool(fmt.Errorf("unknown input tool: %s", name))
+	}
+
+	if wrapper.Ref != "" {
+		node, ok := s.getA11yRef(wrapper.Ref)
+		if !ok {
+			return errTool(fmt.Errorf("unknown a11y ref %q (call a11y_tree first)", wrapper.Ref))
+		}
+		req.X = node.CX
+		req.Y = node.CY
+		req.ActiveWindow = false
+	} else if wrapper.CoordSpace != "" {
+		switch strings.ToLower(strings.TrimSpace(wrapper.CoordSpace)) {
+		case "global":
+			req.ActiveWindow = false
+		case "window":
+			req.ActiveWindow = true
+		case "screen_capture":
+			ls := s.getLastScreen()
+			if ls == nil {
+				return errTool(fmt.Errorf("coord_space=screen_capture requires a prior screen_capture call"))
+			}
+			req.X = scaleScreenCoord(req.X, ls.Width, ls.LogicalWidth, ls.OriginX)
+			req.Y = scaleScreenCoord(req.Y, ls.Height, ls.LogicalHeight, ls.OriginY)
+			if req.Kind == "drag" {
+				req.X2 = scaleScreenCoord(req.X2, ls.Width, ls.LogicalWidth, ls.OriginX)
+				req.Y2 = scaleScreenCoord(req.Y2, ls.Height, ls.LogicalHeight, ls.OriginY)
+			}
+			req.ActiveWindow = false
+		default:
+			return errTool(fmt.Errorf("invalid coord_space %q (expected global, window, or screen_capture)", wrapper.CoordSpace))
+		}
 	}
 
 	if s.Policy != nil {
@@ -406,7 +558,7 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 			if err != nil {
 				return errTool(err)
 			}
-			return okTool("ok")
+			return s.finishInputResult(ctx, req, false, 0, wrapper.captureAfterOpts)
 		}
 	}
 
@@ -476,13 +628,21 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 				}
 			}
 			if lane != "kbd" {
-				if cx, cy, err := hc.CursorPos(ctx); err == nil {
-					if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
-						cx -= minX
-						cy -= minY
+				if !s.cursorTry {
+					s.cursorTry = true
+					if ov, oerr := overlay.Connect(); oerr == nil {
+						s.cursorOv = ov
 					}
-					dev.SetCursorPos(cx, cy)
 				}
+				var minX, minY int32
+				if gx, gy, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+					minX, minY = gx, gy
+				}
+				monX, monY := tray.FocusedMonitorOrigin(ctx, hc)
+				if cx, cy, err := hc.CursorPos(ctx); err == nil {
+					dev.SetCursorPos(cx-minX, cy-minY)
+				}
+				tray.AttachCursorOverlay(dev, s.cursorOv, minX, minY, monX, monY)
 			}
 		} else if req.ExpectWindow != "" {
 			return errTool(err)
@@ -496,10 +656,7 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 		return errTool(err)
 	}
 	s.pushTrayAudit("uinput", name, true, "")
-	if req.DryRun {
-		return jsonTool(map[string]any{"dry_run": true, "events": len(dev.Events)})
-	}
-	return okTool("ok")
+	return s.finishInputResult(ctx, req, req.DryRun, len(dev.Events), wrapper.captureAfterOpts)
 }
 
 func (s *Server) callCDPTargets(ctx context.Context, rawArgs json.RawMessage) toolResult {
@@ -534,8 +691,14 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		TargetID   string            `json:"target_id"`
 		BaseURL    string            `json:"base_url"`
 		URL        string            `json:"url"`
+		WaitUntil  string            `json:"wait_until"`
 		Expression string            `json:"expression"`
 		Selector   string            `json:"selector"`
+		Text       string            `json:"text"`
+		Key        string            `json:"key"`
+		DeltaX     float64           `json:"delta_x"`
+		DeltaY     float64           `json:"delta_y"`
+		TimeoutMs  int               `json:"timeout_ms"`
 		X          *float64          `json:"x"`
 		Y          *float64          `json:"y"`
 		Button     string            `json:"button"`
@@ -560,9 +723,22 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		if args.Selector == "" && (args.X == nil || args.Y == nil) {
 			return errTool(fmt.Errorf("cdp_click requires selector or both x and y"))
 		}
+	case "cdp_type":
+		if args.Text == "" {
+			return errTool(fmt.Errorf("cdp_type: text is required"))
+		}
+	case "cdp_press_key":
+		if strings.TrimSpace(args.Key) == "" {
+			return errTool(fmt.Errorf("cdp_press_key: key is required"))
+		}
+	case "cdp_wait":
+		if strings.TrimSpace(args.Selector) == "" && strings.TrimSpace(args.Expression) == "" {
+			return errTool(fmt.Errorf("cdp_wait requires selector or expression"))
+		}
 	}
 
-	isMutation := name == "cdp_navigate" || name == "cdp_eval" || name == "cdp_click"
+	isMutation := name == "cdp_navigate" || name == "cdp_eval" || name == "cdp_click" ||
+		name == "cdp_type" || name == "cdp_press_key" || name == "cdp_scroll"
 	if s.Policy != nil {
 		if err := s.Policy.CheckCDP(name, args.URL, isMutation); err != nil {
 			s.pushTrayAudit("cdp", name, false, err.Error())
@@ -584,38 +760,53 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	}
 	args.WSURL = wsURL
 
-	conn, err := cdp.Connect(ctx, args.WSURL)
+	conn, pooled, err := s.getCDPConn(ctx, args.WSURL)
 	if err != nil {
 		return errTool(err)
 	}
-	defer conn.Close()
+	if !pooled {
+		defer conn.Close()
+	}
+
+	invalidateOnErr := func(err error) toolResult {
+		if pooled && s.cdpPool != nil {
+			s.cdpPool.Invalidate(args.WSURL)
+		}
+		return errTool(err)
+	}
 
 	switch name {
 	case "cdp_navigate":
-		res, err := conn.Navigate(ctx, args.URL)
+		var res json.RawMessage
+		var err error
+		if strings.TrimSpace(args.WaitUntil) != "" {
+			res, err = conn.NavigateWait(ctx, args.URL, args.WaitUntil)
+		} else {
+			res, err = conn.Navigate(ctx, args.URL)
+		}
 		if err != nil {
-			return errTool(err)
+			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
 	case "cdp_eval":
 		res, err := conn.Evaluate(ctx, args.Expression)
 		if err != nil {
-			return errTool(err)
+			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
 	case "cdp_dom_summary":
 		res, err := conn.DOMSummary(ctx)
 		if err != nil {
-			return errTool(err)
+			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool(string(res))
 	case "cdp_click":
 		if args.Selector != "" {
 			if err := conn.ClickSelector(ctx, args.Selector); err != nil {
-				return errTool(err)
+				return invalidateOnErr(err)
 			}
 			s.pushTrayAudit("cdp", name, true, "")
 			return okTool("ok")
@@ -625,18 +816,58 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		if args.Button != "" && args.Button != "left" {
 			if err := conn.DispatchMouse(ctx, "mouseMoved", *args.X, *args.Y, "none"); err != nil {
-				return errTool(err)
+				return invalidateOnErr(err)
 			}
 			if err := conn.DispatchMouse(ctx, "mousePressed", *args.X, *args.Y, args.Button); err != nil {
-				return errTool(err)
+				return invalidateOnErr(err)
 			}
 			if err := conn.DispatchMouse(ctx, "mouseReleased", *args.X, *args.Y, args.Button); err != nil {
-				return errTool(err)
+				return invalidateOnErr(err)
 			}
 		} else {
 			if err := conn.ClickAt(ctx, *args.X, *args.Y); err != nil {
-				return errTool(err)
+				return invalidateOnErr(err)
 			}
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
+	case "cdp_type":
+		if args.Selector != "" {
+			if err := conn.FillSelector(ctx, args.Selector, args.Text); err != nil {
+				return invalidateOnErr(err)
+			}
+		} else {
+			if err := conn.TypeText(ctx, args.Text); err != nil {
+				return invalidateOnErr(err)
+			}
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
+	case "cdp_press_key":
+		if err := conn.PressKey(ctx, args.Key); err != nil {
+			return invalidateOnErr(err)
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
+	case "cdp_scroll":
+		if err := conn.Scroll(ctx, args.DeltaX, args.DeltaY); err != nil {
+			return invalidateOnErr(err)
+		}
+		s.pushTrayAudit("cdp", name, true, "")
+		return okTool("ok")
+	case "cdp_wait":
+		timeout := 5 * time.Second
+		if args.TimeoutMs > 0 {
+			timeout = time.Duration(args.TimeoutMs) * time.Millisecond
+		}
+		var err error
+		if strings.TrimSpace(args.Selector) != "" {
+			err = conn.WaitForSelector(ctx, args.Selector, timeout)
+		} else {
+			err = conn.WaitForFunction(ctx, args.Expression, timeout)
+		}
+		if err != nil {
+			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		return okTool("ok")
@@ -648,7 +879,7 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 			Clip:    args.Clip,
 		})
 		if err != nil {
-			return errTool(err)
+			return invalidateOnErr(err)
 		}
 		s.pushTrayAudit("cdp", name, true, "")
 		mime := "image/jpeg"
@@ -659,6 +890,15 @@ func (s *Server) callCDPTool(ctx context.Context, name string, rawArgs json.RawM
 	default:
 		return errTool(fmt.Errorf("unknown cdp tool: %s", name))
 	}
+}
+
+func (s *Server) getCDPConn(ctx context.Context, wsURL string) (*cdp.Conn, bool, error) {
+	if s.cdpPool != nil {
+		conn, err := s.cdpPool.GetOrConnect(ctx, wsURL)
+		return conn, true, err
+	}
+	conn, err := cdp.Connect(ctx, wsURL)
+	return conn, false, err
 }
 
 func (s *Server) resolveAndCheckCDPTarget(ctx context.Context, name, base, wsURL, targetID string, isMutation bool) (string, error) {
@@ -750,6 +990,61 @@ func (s *Server) checkActiveWindowAllowed(ctx context.Context) error {
 	return nil
 }
 
+type a11yNodeWithRef struct {
+	Ref string `json:"ref,omitempty"`
+	a11y.Node
+}
+
+func (s *Server) setA11yRefs(nodes []a11y.Node) []a11yNodeWithRef {
+	out := make([]a11yNodeWithRef, len(nodes))
+	refs := make(map[string]a11y.Node, len(nodes))
+	for i, n := range nodes {
+		ref := fmt.Sprintf("e%d", i+1)
+		refs[ref] = n
+		out[i] = a11yNodeWithRef{Ref: ref, Node: n}
+	}
+	s.refsMu.Lock()
+	s.a11yRefs = refs
+	s.refsMu.Unlock()
+	return out
+}
+
+func (s *Server) getA11yRef(ref string) (a11y.Node, bool) {
+	s.refsMu.Lock()
+	defer s.refsMu.Unlock()
+	if s.a11yRefs == nil {
+		return a11y.Node{}, false
+	}
+	n, ok := s.a11yRefs[ref]
+	return n, ok
+}
+
+func (s *Server) setLastScreen(res screen.Result) {
+	s.lastScreenMu.Lock()
+	cp := res
+	cp.Data = nil
+	cp.Base64 = ""
+	s.lastScreen = &cp
+	s.lastScreenMu.Unlock()
+}
+
+func (s *Server) getLastScreen() *screen.Result {
+	s.lastScreenMu.Lock()
+	defer s.lastScreenMu.Unlock()
+	if s.lastScreen == nil {
+		return nil
+	}
+	cp := *s.lastScreen
+	return &cp
+}
+
+func scaleScreenCoord(v int32, imgDim, logicalDim, origin int) int32 {
+	if imgDim > 0 && logicalDim > 0 && imgDim != logicalDim {
+		return int32(math.Round(float64(v)*float64(logicalDim)/float64(imgDim))) + int32(origin)
+	}
+	return int32(v) + int32(origin)
+}
+
 func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) toolResult {
 	var args struct {
 		App      string `json:"app"`
@@ -787,8 +1082,58 @@ func (s *Server) callA11yTree(ctx context.Context, rawArgs json.RawMessage) tool
 	if s.Policy != nil {
 		nodes = filterDeniedA11yNodes(s.Policy, nodes)
 	}
+	withRefs := s.setA11yRefs(nodes)
 	s.pushTrayAudit("screen", "a11y_tree", true, "")
-	return jsonTool(nodes)
+	return jsonTool(withRefs)
+}
+
+func (s *Server) callA11yAct(ctx context.Context, rawArgs json.RawMessage) toolResult {
+	var args struct {
+		Ref    string `json:"ref"`
+		Dest   string `json:"dest"`
+		Path   string `json:"path"`
+		Action string `json:"action"`
+	}
+	if err := unmarshalOptionalArgs(rawArgs, &args); err != nil {
+		return errTool(err)
+	}
+	if args.Ref != "" {
+		n, ok := s.getA11yRef(args.Ref)
+		if !ok {
+			return errTool(fmt.Errorf("unknown a11y ref %q (call a11y_tree first)", args.Ref))
+		}
+		args.Dest = n.Dest
+		args.Path = n.Path
+	}
+	if strings.TrimSpace(args.Dest) == "" || strings.TrimSpace(args.Path) == "" {
+		return errTool(fmt.Errorf("a11y_act requires ref or both dest and path"))
+	}
+	if s.Policy != nil {
+		if err := s.Policy.CheckUinput("a11y_act"); err != nil {
+			s.pushTrayAudit("uinput", "a11y_act", false, err.Error())
+			return errTool(err)
+		}
+		if err := s.checkActiveWindowAllowed(ctx); err != nil {
+			s.pushTrayAudit("uinput", "a11y_act", false, err.Error())
+			return errTool(err)
+		}
+	}
+	act := strings.TrimSpace(args.Action)
+	if act == "" {
+		act = "click"
+	}
+	var err error
+	if strings.EqualFold(act, "focus") {
+		err = a11y.GrabFocus(ctx, args.Dest, args.Path)
+	} else {
+		err = a11y.DoAction(ctx, args.Dest, args.Path, act)
+	}
+	if err != nil {
+		s.pushTrayAudit("uinput", "a11y_act", false, err.Error())
+		return errTool(err)
+	}
+	s.pushTrayAudit("uinput", "a11y_act", true, "")
+	return okTool("ok")
 }
 
 func filterDeniedA11yNodes(pm *policy.Manager, nodes []a11y.Node) []a11y.Node {
@@ -819,6 +1164,7 @@ func (s *Server) callScreenCapture(ctx context.Context, rawArgs json.RawMessage)
 		s.pushTrayAudit("screen", "capture", false, err.Error())
 		return errTool(err)
 	}
+	s.setLastScreen(res)
 	s.pushTrayAudit("screen", "capture", true, "")
 	metaMap := map[string]any{
 		"format":      res.Format,
@@ -1009,6 +1355,7 @@ func toolDefinitions() []toolDef {
 			InputSchema: schema(map[string]any{
 				"text":          strPropD("Text to type"),
 				"delay_ms":      intPropD("Per-keystroke delay in ms"),
+				"fast":          boolPropD("Use minimal typing delay"),
 				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
 				"dry_run":       boolPropD("Simulate without emitting real input events"),
 			}, "text"),
@@ -1029,6 +1376,7 @@ func toolDefinitions() []toolDef {
 				"dx":            intPropD("Relative X delta in logical pixels"),
 				"dy":            intPropD("Relative Y delta in logical pixels"),
 				"speed":         numPropD("Pointer speed multiplier"),
+				"fast":          boolPropD("Jump pointer directly without human-paced interpolation"),
 				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
 				"dry_run":       boolPropD("Simulate without emitting real input events"),
 			}, "dx", "dy"),
@@ -1038,24 +1386,69 @@ func toolDefinitions() []toolDef {
 			Description: "Click mouse button at current cursor position",
 			InputSchema: schema(map[string]any{
 				"button":        strPropD("Mouse button: left (default), right, middle"),
+				"fast":          boolPropD("Minimal press/release delay"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"dry_run":       boolPropD("Simulate without emitting real input events"),
+			}),
+		},
+		{
+			Name:        "input_double_click",
+			Description: "Double-click mouse button at current cursor position",
+			InputSchema: schema(map[string]any{
+				"button":        strPropD("Mouse button: left (default), right, middle"),
+				"fast":          boolPropD("Minimal press/release delay"),
 				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
 				"dry_run":       boolPropD("Simulate without emitting real input events"),
 			}),
 		},
 		{
 			Name:        "input_click_at",
-			Description: "Move mouse to logical (x,y) on (screen_w x screen_h) and click. Uses global logical coords by default (auto-resolves desktop bounds from hypr_monitors); set active_window=true only for window-relative coords.",
+			Description: "Move mouse to logical (x,y) or a11y ref and click. Supports coord_space ('global', 'window', 'screen_capture') or ref from a11y_tree.",
 			InputSchema: schema(map[string]any{
-				"x":             intPropD("Target X in logical pixels (global by default, or window-relative if active_window=true)"),
-				"y":             intPropD("Target Y in logical pixels (global by default, or window-relative if active_window=true)"),
+				"x":             intPropD("Target X (global by default, or according to coord_space)"),
+				"y":             intPropD("Target Y (global by default, or according to coord_space)"),
+				"ref":           strPropD("Optional element ref from a11y_tree (e.g. 'e1'); overrides x/y"),
+				"coord_space":   strPropD("Coordinate space: 'global' (default), 'window', or 'screen_capture' (auto-scales from last screen_capture)"),
 				"screen_w":      intPropD("Optional logical desktop width (omit or 0 to auto-resolve from hypr_monitors)"),
 				"screen_h":      intPropD("Optional logical desktop height (omit or 0 to auto-resolve from hypr_monitors)"),
 				"active_window": boolPropD("Interpret (x, y) relative to active window origin; do NOT set true for global a11y_tree coords"),
 				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
-				"speed":         numPropD("Pointer speed multiplier"),
-				"button":        strPropD("Mouse button: left (default), right, middle"),
-				"dry_run":       boolPropD("Simulate without emitting real input events"),
-			}, "x", "y"),
+				"speed":                 numPropD("Pointer speed multiplier"),
+				"fast":                  boolPropD("Jump pointer directly without human-paced interpolation"),
+				"button":                strPropD("Mouse button: left (default), right, middle"),
+				"capture_after":         boolPropD("Wait to settle and return a post-action screenshot in the same call"),
+				"wait_change":           boolPropD("When capture_after=true, wait for screen pixels to change before capturing"),
+				"change_timeout_ms":     intPropD("Max wait in ms for wait_change (default 5000)"),
+				"settle_ms":             intPropD("Milliseconds to wait before capturing (default 80 when wait_change=false)"),
+				"capture_scale":         numPropD("Post-action screenshot scale factor (default 0.5)"),
+				"capture_active_window": boolPropD("Capture only active window after action"),
+				"dry_run":               boolPropD("Simulate without emitting real input events"),
+			}),
+		},
+		{
+			Name:        "input_drag",
+			Description: "Drag mouse from (x, y) to (x2, y2)",
+			InputSchema: schema(map[string]any{
+				"x":             intPropD("Start X coordinate"),
+				"y":             intPropD("Start Y coordinate"),
+				"x2":            intPropD("End X coordinate"),
+				"y2":            intPropD("End Y coordinate"),
+				"coord_space":   strPropD("Coordinate space: 'global' (default), 'window', or 'screen_capture'"),
+				"screen_w":      intPropD("Optional logical desktop width"),
+				"screen_h":      intPropD("Optional logical desktop height"),
+				"active_window": boolPropD("Interpret coordinates relative to active window origin"),
+				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
+				"speed":                 numPropD("Pointer speed multiplier"),
+				"fast":                  boolPropD("Jump pointer directly without human-paced interpolation"),
+				"button":                strPropD("Mouse button: left (default), right, middle"),
+				"capture_after":         boolPropD("Wait to settle and return a post-action screenshot in the same call"),
+				"wait_change":           boolPropD("When capture_after=true, wait for screen pixels to change before capturing"),
+				"change_timeout_ms":     intPropD("Max wait in ms for wait_change (default 5000)"),
+				"settle_ms":             intPropD("Milliseconds to wait before capturing (default 80 when wait_change=false)"),
+				"capture_scale":         numPropD("Post-action screenshot scale factor (default 0.5)"),
+				"capture_active_window": boolPropD("Capture only active window after action"),
+				"dry_run":               boolPropD("Simulate without emitting real input events"),
+			}, "x", "y", "x2", "y2"),
 		},
 		{
 			Name:        "input_scroll",
@@ -1098,21 +1491,37 @@ func toolDefinitions() []toolDef {
 						"required": []string{"action"},
 					},
 				},
-				"active_window": boolPropD("Default active_window for move_abs/click_at steps"),
-				"expect_window": strPropD("Abort if active window class/title does not contain this substring"),
-				"speed":         numPropD("Default pointer speed multiplier"),
-				"dry_run":       boolPropD("Simulate without emitting real input events"),
+				"active_window":         boolPropD("Default active_window for move_abs/click_at steps"),
+				"expect_window":         strPropD("Abort if active window class/title does not contain this substring"),
+				"speed":                 numPropD("Default pointer speed multiplier"),
+				"capture_after":         boolPropD("Wait to settle and return a post-action screenshot in the same call"),
+				"wait_change":           boolPropD("When capture_after=true, wait for screen pixels to change before capturing"),
+				"change_timeout_ms":     intPropD("Max wait in ms for wait_change (default 5000)"),
+				"settle_ms":             intPropD("Milliseconds to wait before capturing (default 80 when wait_change=false)"),
+				"capture_scale":         numPropD("Post-action screenshot scale factor (default 0.5)"),
+				"capture_active_window": boolPropD("Capture only active window after action"),
+				"dry_run":               boolPropD("Simulate without emitting real input events"),
 			}, "steps"),
 		},
 		{
 			Name:        "a11y_tree",
-			Description: "Query AT-SPI2 accessibility tree for visible UI elements; returns global logical (cx, cy) screen coordinates (pass to input_click_at with active_window=false)",
+			Description: "Query AT-SPI2 accessibility tree for visible UI elements; returns ref IDs (e.g. 'e1') and global logical (cx, cy) screen coordinates",
 			InputSchema: schema(map[string]any{
 				"app":       strPropD("Case-insensitive application name substring filter"),
 				"role":      strPropD("Case-insensitive role substring filter (e.g. button, link, text)"),
 				"text":      strPropD("Case-insensitive accessible name/text substring filter"),
 				"max_depth": intPropD("Maximum tree depth to traverse (default 12)"),
 				"max_items": intPropD("Maximum matching nodes to return (default 80)"),
+			}),
+		},
+		{
+			Name:        "a11y_act",
+			Description: "Invoke a semantic AT-SPI2 action (click/press/focus) on an element by ref from a11y_tree or dest+path",
+			InputSchema: schema(map[string]any{
+				"ref":    strPropD("Element ref from a11y_tree (e.g. 'e1')"),
+				"dest":   strPropD("D-Bus destination (if ref omitted)"),
+				"path":   strPropD("D-Bus object path (if ref omitted)"),
+				"action": strPropD("Action name: 'click' (default), 'press', or 'focus'"),
 			}),
 		},
 		{
@@ -1141,12 +1550,13 @@ func toolDefinitions() []toolDef {
 		},
 		{
 			Name:        "cdp_navigate",
-			Description: "Navigate CDP target to a URL",
+			Description: "Navigate CDP target to a URL (optionally waiting for load/domcontentloaded)",
 			InputSchema: schema(map[string]any{
-				"ws_url":    strPropD("Explicit target WebSocket URL"),
-				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
-				"base_url":  strPropD("CDP HTTP endpoint"),
-				"url":       strPropD("Destination URL"),
+				"ws_url":     strPropD("Explicit target WebSocket URL"),
+				"target_id":  strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":   strPropD("CDP HTTP endpoint"),
+				"url":        strPropD("Destination URL"),
+				"wait_until": strPropD("Wait condition: 'none' (default), 'load', or 'domcontentloaded'"),
 			}, "url"),
 		},
 		{
@@ -1179,6 +1589,50 @@ func toolDefinitions() []toolDef {
 				"x":         numPropD("Viewport X coordinate in CSS pixels (used when selector is omitted)"),
 				"y":         numPropD("Viewport Y coordinate in CSS pixels (used when selector is omitted)"),
 				"button":    strPropD("Mouse button: left (default), right, middle"),
+			}),
+		},
+		{
+			Name:        "cdp_type",
+			Description: "Type or fill text into the focused element or a CSS selector via CDP",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"text":      strPropD("Text to type or fill"),
+				"selector":  strPropD("Optional CSS selector to focus, clear, and fill"),
+			}, "text"),
+		},
+		{
+			Name:        "cdp_press_key",
+			Description: "Press a key (e.g. Enter, Tab, Escape, Backspace) via CDP",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"key":       strPropD("Key name (e.g. 'Enter', 'Tab', 'Escape')"),
+			}, "key"),
+		},
+		{
+			Name:        "cdp_scroll",
+			Description: "Scroll the CDP target viewport by (delta_x, delta_y)",
+			InputSchema: schema(map[string]any{
+				"ws_url":    strPropD("Explicit target WebSocket URL"),
+				"target_id": strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":  strPropD("CDP HTTP endpoint"),
+				"delta_x":   numPropD("Horizontal scroll delta"),
+				"delta_y":   numPropD("Vertical scroll delta (positive=down, negative=up)"),
+			}),
+		},
+		{
+			Name:        "cdp_wait",
+			Description: "Wait for a CSS selector or JS predicate expression to become truthy in CDP target",
+			InputSchema: schema(map[string]any{
+				"ws_url":     strPropD("Explicit target WebSocket URL"),
+				"target_id":  strPropD("Target ID or URL/title substring (defaults to first page)"),
+				"base_url":   strPropD("CDP HTTP endpoint"),
+				"selector":   strPropD("CSS selector to wait for"),
+				"expression": strPropD("JS predicate expression to wait for"),
+				"timeout_ms": intPropD("Timeout in milliseconds (default 5000)"),
 			}),
 		},
 		{

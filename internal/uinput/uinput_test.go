@@ -405,3 +405,90 @@ func TestExtendedKeysCombosCRLFAndCursorTracking(t *testing.T) {
 		t.Fatalf("expected 0 emitted events when AbortCheck fails, got %d", len(dev.Events))
 	}
 }
+
+func TestFastModeMoveAbsAndType(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-fast", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+	dev.Fast = true
+
+	if err := dev.MoveAbs(500, 250, 1000, 1000); err != nil {
+		t.Fatalf("Fast MoveAbs: %v", err)
+	}
+	if len(dev.Events) != 3 {
+		t.Fatalf("expected exactly 3 events (1 EV_ABS+EV_SYN frame) in Fast MoveAbs, got %d", len(dev.Events))
+	}
+	if dev.Events[0].Type != EvAbs || dev.Events[0].Code != AbsX || dev.Events[1].Code != AbsY || dev.Events[2].Type != EvSyn {
+		t.Fatalf("unexpected Fast MoveAbs events: %+v", dev.Events)
+	}
+	if dev.cursorX != 500 || dev.cursorY != 250 {
+		t.Fatalf("expected cursor=(500,250), got (%d,%d)", dev.cursorX, dev.cursorY)
+	}
+
+	dev.Events = nil
+	if err := dev.TypeText("ab"); err != nil {
+		t.Fatalf("Fast TypeText: %v", err)
+	}
+	if len(dev.Events) != 8 {
+		t.Fatalf("expected 8 events for Fast TypeText(\"ab\"), got %d", len(dev.Events))
+	}
+}
+
+func TestDoubleClickAndDragDryRun(t *testing.T) {
+	dev, err := OpenVirtualDevice("test-drag", true)
+	if err != nil {
+		t.Fatalf("OpenVirtualDevice: %v", err)
+	}
+	defer dev.Close()
+	dev.Fast = true
+
+	if err := dev.DoubleClick("left"); err != nil {
+		t.Fatalf("DoubleClick: %v", err)
+	}
+	// 2 clicks * (press + syn + release + syn) = 8 events
+	if len(dev.Events) != 8 {
+		t.Fatalf("expected 8 events for DoubleClick, got %d", len(dev.Events))
+	}
+	for _, idx := range []int{0, 2, 4, 6} {
+		if dev.Events[idx].Type != EvKey || dev.Events[idx].Code != BtnLeft {
+			t.Fatalf("expected BtnLeft at event %d, got %+v", idx, dev.Events[idx])
+		}
+	}
+
+	dev.Events = nil
+	if err := dev.DoubleClick("bogus"); err == nil || len(dev.Events) != 0 {
+		t.Fatalf("expected error and 0 events for unknown button, got err=%v events=%d", err, len(dev.Events))
+	}
+
+	if err := dev.Drag(100, 100, 400, 300, 1000, 1000, "left"); err != nil {
+		t.Fatalf("Drag: %v", err)
+	}
+	// Fast MoveAbs(100,100)=3 + press+syn=2 + Fast MoveAbs(400,300)=3 + release+syn=2 => 10 events
+	if len(dev.Events) != 10 {
+		t.Fatalf("expected 10 events for Fast Drag, got %d", len(dev.Events))
+	}
+	if dev.Events[3].Type != EvKey || dev.Events[3].Code != BtnLeft || dev.Events[3].Value != 1 {
+		t.Fatalf("expected BtnLeft press at index 3, got %+v", dev.Events[3])
+	}
+	if dev.Events[8].Type != EvKey || dev.Events[8].Code != BtnLeft || dev.Events[8].Value != 0 {
+		t.Fatalf("expected BtnLeft release at index 8, got %+v", dev.Events[8])
+	}
+	if dev.cursorX != 400 || dev.cursorY != 300 {
+		t.Fatalf("expected cursor=(400,300) after Drag, got (%d,%d)", dev.cursorX, dev.cursorY)
+	}
+
+	dev.Events = nil
+	if err := dev.Drag(0, 0, 10, 10, 1000, 1000, "bogus"); err == nil || len(dev.Events) != 0 {
+		t.Fatalf("expected error and 0 events for unknown Drag button, got err=%v events=%d", err, len(dev.Events))
+	}
+
+	dev.AbortCheck = func() error { return fmt.Errorf("aborted") }
+	if err := dev.DoubleClick("left"); err == nil {
+		t.Fatal("expected AbortCheck error from DoubleClick")
+	}
+	if err := dev.Drag(0, 0, 10, 10, 1000, 1000, "left"); err == nil {
+		t.Fatal("expected AbortCheck error from Drag")
+	}
+}

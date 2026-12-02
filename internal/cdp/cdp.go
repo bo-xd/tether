@@ -115,7 +115,15 @@ func ResolveTarget(ctx context.Context, baseURL, targetOrQuery string) (*Target,
 			}
 		}
 	}
-	return nil, fmt.Errorf("cdp: target %q not found", targetOrQuery)
+	pages := FilterTargets(targets, false)
+	if len(pages) == 0 {
+		return nil, fmt.Errorf("cdp: target %q not found (no page targets available)", targetOrQuery)
+	}
+	avail := make([]string, 0, len(pages))
+	for _, p := range pages {
+		avail = append(avail, fmt.Sprintf("%s: %q (%s)", p.ID, p.Title, p.URL))
+	}
+	return nil, fmt.Errorf("cdp: target %q not found; available page targets: [%s]", targetOrQuery, strings.Join(avail, ", "))
 }
 
 func httpGetJSON(ctx context.Context, endpoint string) (json.RawMessage, error) {
@@ -150,8 +158,15 @@ type Conn struct {
 	nextID  atomic.Int64
 	mu      sync.Mutex
 	pending map[int64]chan rpcResponse
+	subs    map[uint64]eventSub
+	nextSub uint64
 	closed  chan struct{}
 	closing bool
+}
+
+type eventSub struct {
+	method string
+	ch     chan json.RawMessage
 }
 
 type rpcRequest struct {
@@ -164,6 +179,8 @@ type rpcResponse struct {
 	ID     int64           `json:"id"`
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  *rpcError       `json:"error,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
 }
 
 type rpcError struct {
@@ -214,8 +231,22 @@ func (c *Conn) readLoop() {
 			return
 		}
 		var resp rpcResponse
-		if err := json.Unmarshal(msg, &resp); err != nil || resp.ID == 0 {
-			// Ignore unsolicited events when not subscribed.
+		if err := json.Unmarshal(msg, &resp); err != nil {
+			continue
+		}
+		if resp.ID == 0 {
+			if resp.Method != "" {
+				c.mu.Lock()
+				for _, sub := range c.subs {
+					if sub.method == resp.Method {
+						select {
+						case sub.ch <- resp.Params:
+						default:
+						}
+					}
+				}
+				c.mu.Unlock()
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -297,9 +328,179 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	}
 }
 
+// IsClosed reports whether the connection has been closed or is closing.
+func (c *Conn) IsClosed() bool {
+	if c == nil || c.ws == nil {
+		return true
+	}
+	c.mu.Lock()
+	closing := c.closing
+	c.mu.Unlock()
+	if closing {
+		return true
+	}
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Conn) subscribe(method string) (<-chan json.RawMessage, func()) {
+	ch := make(chan json.RawMessage, 16)
+	c.mu.Lock()
+	if c.subs == nil {
+		c.subs = make(map[uint64]eventSub)
+	}
+	c.nextSub++
+	id := c.nextSub
+	c.subs[id] = eventSub{method: method, ch: ch}
+	c.mu.Unlock()
+	return ch, func() {
+		c.mu.Lock()
+		delete(c.subs, id)
+		c.mu.Unlock()
+	}
+}
+
 // Navigate navigates the target to url via Page.navigate.
 func (c *Conn) Navigate(ctx context.Context, url string) (json.RawMessage, error) {
 	return c.Call(ctx, "Page.navigate", map[string]any{"url": url})
+}
+
+// NavigateWait navigates the target to url and waits for the specified lifecycle event
+// ("load", "domcontentloaded", or "none"; empty defaults to "load").
+func (c *Conn) NavigateWait(ctx context.Context, url, waitUntil string) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mode := strings.ToLower(strings.TrimSpace(waitUntil))
+	if mode == "" {
+		mode = "load"
+	}
+	var eventName string
+	switch mode {
+	case "none":
+		return c.Navigate(ctx, url)
+	case "load":
+		eventName = "Page.loadEventFired"
+	case "domcontentloaded":
+		eventName = "Page.domContentLoadedEventFired"
+	default:
+		return nil, fmt.Errorf("cdp: unsupported waitUntil %q (expected load, domcontentloaded, or none)", waitUntil)
+	}
+
+	evCh, unsub := c.subscribe(eventName)
+	defer unsub()
+
+	if _, err := c.Call(ctx, "Page.enable", nil); err != nil {
+		return nil, err
+	}
+	raw, err := c.Navigate(ctx, url)
+	if err != nil {
+		return raw, err
+	}
+	var navOut struct {
+		ErrorText string `json:"errorText"`
+	}
+	if json.Unmarshal(raw, &navOut) == nil && navOut.ErrorText != "" {
+		return raw, fmt.Errorf("cdp: navigate %s: %s", url, navOut.ErrorText)
+	}
+
+	select {
+	case <-evCh:
+		return raw, nil
+	case <-c.closed:
+		return raw, fmt.Errorf("cdp: connection closed waiting for %s", eventName)
+	case <-ctx.Done():
+		return raw, ctx.Err()
+	}
+}
+
+// WaitForSelector polls until an element matching selector exists in the DOM or timeout/ctx expires.
+func (c *Conn) WaitForSelector(ctx context.Context, selector string, timeout time.Duration) error {
+	if strings.TrimSpace(selector) == "" {
+		return fmt.Errorf("cdp: wait for selector: empty selector")
+	}
+	selJSON, err := json.Marshal(selector)
+	if err != nil {
+		return err
+	}
+	return c.WaitForFunction(ctx, fmt.Sprintf("Boolean(document.querySelector(%s))", string(selJSON)), timeout)
+}
+
+// WaitForFunction polls until expr (or the function it evaluates to) returns a truthy value.
+func (c *Conn) WaitForFunction(ctx context.Context, expr string, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(expr) == "" {
+		return fmt.Errorf("cdp: wait for function: empty expression")
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	wrapped := fmt.Sprintf(`(() => {
+  const fn = (%s);
+  return Boolean(typeof fn === 'function' ? fn() : fn);
+})()`, expr)
+
+	var lastErr error
+	check := func() (bool, error) {
+		raw, err := c.Evaluate(ctx, wrapped)
+		if err != nil {
+			if c.IsClosed() || ctx.Err() != nil {
+				return false, err
+			}
+			lastErr = err
+			return false, nil
+		}
+		var out struct {
+			ExceptionDetails *evalExceptionDetails `json:"exceptionDetails"`
+			Result           struct {
+				Value bool `json:"value"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			lastErr = fmt.Errorf("cdp: parse wait result: %w", err)
+			return false, nil
+		}
+		if out.ExceptionDetails != nil {
+			lastErr = fmt.Errorf("cdp: wait expression: %s", out.ExceptionDetails.message())
+			return false, nil
+		}
+		return out.Result.Value, nil
+	}
+
+	if ok, err := check(); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
+
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closed:
+			return fmt.Errorf("cdp: connection closed waiting for condition")
+		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%w (last error: %v)", ctx.Err(), lastErr)
+			}
+			return ctx.Err()
+		case <-ticker.C:
+			if ok, err := check(); err != nil {
+				return err
+			} else if ok {
+				return nil
+			}
+		}
+	}
 }
 
 // Evaluate evaluates a JS expression via Runtime.evaluate.
@@ -602,6 +803,177 @@ func (c *Conn) DispatchKey(ctx context.Context, eventType, text string) error {
 	_, err := c.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
 		"type": eventType,
 		"text": text,
+	})
+	return err
+}
+
+// TypeText inserts text at the current focus using Input.insertText.
+func (c *Conn) TypeText(ctx context.Context, text string) error {
+	_, err := c.Call(ctx, "Input.insertText", map[string]any{
+		"text": text,
+	})
+	return err
+}
+
+// FillSelector focuses the first element matching selector, sets its value, and dispatches input/change events.
+func (c *Conn) FillSelector(ctx context.Context, selector, text string) error {
+	if strings.TrimSpace(selector) == "" {
+		return fmt.Errorf("cdp: fill selector: empty selector")
+	}
+	selJSON, err := json.Marshal(selector)
+	if err != nil {
+		return err
+	}
+	textJSON, err := json.Marshal(text)
+	if err != nil {
+		return err
+	}
+	expr := fmt.Sprintf(`(() => {
+  const el = document.querySelector(%s);
+  if (!el) return {error: "element not found"};
+  el.scrollIntoView({block: "center", inline: "center"});
+  if (typeof el.focus === 'function') el.focus();
+  const val = %s;
+  if ('value' in el) {
+    const proto = Object.getPrototypeOf(el);
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && typeof desc.set === 'function') {
+      desc.set.call(el, val);
+    } else {
+      el.value = val;
+    }
+  } else if (el.isContentEditable) {
+    el.textContent = val;
+  } else {
+    return {error: "element is not fillable"};
+  }
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return {ok: true};
+})()`, string(selJSON), string(textJSON))
+
+	raw, err := c.Evaluate(ctx, expr)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		ExceptionDetails *evalExceptionDetails `json:"exceptionDetails"`
+		Result           struct {
+			Value struct {
+				OK    bool   `json:"ok"`
+				Error string `json:"error"`
+			} `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return fmt.Errorf("cdp: parse fill target: %w", err)
+	}
+	if out.ExceptionDetails != nil {
+		return fmt.Errorf("cdp: fill %q: %s", selector, out.ExceptionDetails.message())
+	}
+	if out.Result.Value.Error != "" {
+		return fmt.Errorf("cdp: fill %q: %s", selector, out.Result.Value.Error)
+	}
+	return nil
+}
+
+type keySpec struct {
+	key     string
+	code    string
+	vk      int
+	text    string
+	hasText bool
+}
+
+var namedKeys = map[string]keySpec{
+	"enter":      {key: "Enter", code: "Enter", vk: 13, text: "\r", hasText: true},
+	"return":     {key: "Enter", code: "Enter", vk: 13, text: "\r", hasText: true},
+	"tab":        {key: "Tab", code: "Tab", vk: 9},
+	"escape":     {key: "Escape", code: "Escape", vk: 27},
+	"esc":        {key: "Escape", code: "Escape", vk: 27},
+	"backspace":  {key: "Backspace", code: "Backspace", vk: 8},
+	"delete":     {key: "Delete", code: "Delete", vk: 46},
+	"arrowup":    {key: "ArrowUp", code: "ArrowUp", vk: 38},
+	"arrowdown":  {key: "ArrowDown", code: "ArrowDown", vk: 40},
+	"arrowleft":  {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
+	"arrowright": {key: "ArrowRight", code: "ArrowRight", vk: 39},
+	"home":       {key: "Home", code: "Home", vk: 36},
+	"end":        {key: "End", code: "End", vk: 35},
+	"pageup":     {key: "PageUp", code: "PageUp", vk: 33},
+	"pagedown":   {key: "PageDown", code: "PageDown", vk: 34},
+	"space":      {key: " ", code: "Space", vk: 32, text: " ", hasText: true},
+	" ":          {key: " ", code: "Space", vk: 32, text: " ", hasText: true},
+}
+
+func resolveKeySpec(key string) keySpec {
+	if spec, ok := namedKeys[strings.ToLower(key)]; ok {
+		return spec
+	}
+	spec := keySpec{key: key}
+	runes := []rune(key)
+	if len(runes) == 1 {
+		r := runes[0]
+		spec.text = key
+		spec.hasText = true
+		switch {
+		case r >= 'a' && r <= 'z':
+			upper := r - 'a' + 'A'
+			spec.code = "Key" + string(upper)
+			spec.vk = int(upper)
+		case r >= 'A' && r <= 'Z':
+			spec.code = "Key" + string(r)
+			spec.vk = int(r)
+		case r >= '0' && r <= '9':
+			spec.code = "Digit" + string(r)
+			spec.vk = int(r)
+		}
+	}
+	return spec
+}
+
+// PressKey sends keyDown and keyUp events via Input.dispatchKeyEvent for a key name or character.
+func (c *Conn) PressKey(ctx context.Context, key string) error {
+	if key == "" {
+		return fmt.Errorf("cdp: press key: empty key")
+	}
+	spec := resolveKeySpec(key)
+	downParams := map[string]any{
+		"type": "keyDown",
+		"key":  spec.key,
+	}
+	upParams := map[string]any{
+		"type": "keyUp",
+		"key":  spec.key,
+	}
+	if spec.code != "" {
+		downParams["code"] = spec.code
+		upParams["code"] = spec.code
+	}
+	if spec.vk != 0 {
+		downParams["windowsVirtualKeyCode"] = spec.vk
+		downParams["nativeVirtualKeyCode"] = spec.vk
+		upParams["windowsVirtualKeyCode"] = spec.vk
+		upParams["nativeVirtualKeyCode"] = spec.vk
+	}
+	if spec.hasText {
+		downParams["text"] = spec.text
+		downParams["unmodifiedText"] = spec.text
+	}
+	if _, err := c.Call(ctx, "Input.dispatchKeyEvent", downParams); err != nil {
+		return err
+	}
+	_, err := c.Call(ctx, "Input.dispatchKeyEvent", upParams)
+	return err
+}
+
+// Scroll dispatches a mouseWheel event with the given deltas via Input.dispatchMouseEvent.
+func (c *Conn) Scroll(ctx context.Context, deltaX, deltaY float64) error {
+	_, err := c.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type":   "mouseWheel",
+		"x":      0,
+		"y":      0,
+		"deltaX": deltaX,
+		"deltaY": deltaY,
 	})
 	return err
 }

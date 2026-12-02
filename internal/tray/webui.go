@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -21,6 +22,11 @@ const (
 	webUICookieName   = "tether_ui"
 )
 
+type sseEvent struct {
+	event string
+	data  string
+}
+
 // WebUI serves a local-only, token-authenticated settings and audit web interface.
 type WebUI struct {
 	mgr      *policy.Manager
@@ -31,6 +37,12 @@ type WebUI struct {
 	ln  net.Listener
 	srv *http.Server
 	url string
+
+	sseMu      sync.Mutex
+	sseClients map[chan sseEvent]struct{}
+	lastState  string
+	closedCh   chan struct{}
+	closeOnce  sync.Once
 }
 
 // NewWebUI creates a WebUI backed by mgr. onChange is invoked after config mutations.
@@ -40,9 +52,11 @@ func NewWebUI(mgr *policy.Manager, onChange func()) (*WebUI, error) {
 		return nil, fmt.Errorf("webui: generate token: %w", err)
 	}
 	return &WebUI{
-		mgr:      mgr,
-		onChange: onChange,
-		token:    hex.EncodeToString(raw[:]),
+		mgr:        mgr,
+		onChange:   onChange,
+		token:      hex.EncodeToString(raw[:]),
+		sseClients: make(map[chan sseEvent]struct{}),
+		closedCh:   make(chan struct{}),
 	}, nil
 }
 
@@ -75,8 +89,11 @@ func (w *WebUI) Start() error {
 	return nil
 }
 
-// Close shuts down the HTTP server.
+// Close shuts down the HTTP server and closes active SSE streams.
 func (w *WebUI) Close() error {
+	w.closeOnce.Do(func() {
+		close(w.closedCh)
+	})
 	w.mu.Lock()
 	srv := w.srv
 	w.mu.Unlock()
@@ -105,6 +122,8 @@ func (w *WebUI) Handler() http.Handler {
 	mux.HandleFunc("/api/config", w.withRequestGuard(false, w.handleConfig))
 	mux.HandleFunc("/api/reload", w.withRequestGuard(false, w.handleReload))
 	mux.HandleFunc("/api/audit", w.withRequestGuard(false, w.handleAudit))
+	mux.HandleFunc("/api/pause", w.withRequestGuard(false, w.handlePause))
+	mux.HandleFunc("/api/events", w.withRequestGuard(false, w.handleEvents))
 	return mux
 }
 
@@ -233,6 +252,7 @@ func (w *WebUI) handleConfig(rw http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
 			return
 		}
+		w.PublishState()
 		if w.onChange != nil {
 			w.onChange()
 		}
@@ -266,10 +286,164 @@ func (w *WebUI) handleReload(rw http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	w.PublishState()
 	if w.onChange != nil {
 		w.onChange()
 	}
 	_ = json.NewEncoder(rw).Encode(w.mgr.Config())
+}
+
+func (w *WebUI) handlePause(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	var body struct {
+		Paused *bool `json:"paused"`
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, webUIMaxBodyBytes))
+	if err != nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+			rw.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	if err := w.mgr.Update(func(c *policy.Config) {
+		if body.Paused != nil {
+			c.Paused = *body.Paused
+		} else {
+			c.Paused = !c.Paused
+		}
+	}); err != nil {
+		rw.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	w.PublishState()
+	if w.onChange != nil {
+		w.onChange()
+	}
+	_ = json.NewEncoder(rw).Encode(w.mgr.Config())
+}
+
+// PublishAudit pushes a real-time audit event to all connected SSE clients.
+func (w *WebUI) PublishAudit(entry policy.AuditEntry) {
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	w.broadcast(sseEvent{event: "audit", data: string(b)})
+}
+
+// PublishState pushes the current policy config to all connected SSE clients
+// whenever it has changed since the last broadcast.
+func (w *WebUI) PublishState() {
+	b, err := json.Marshal(w.mgr.Config())
+	if err != nil {
+		return
+	}
+	payload := string(b)
+
+	w.sseMu.Lock()
+	if payload == w.lastState {
+		w.sseMu.Unlock()
+		return
+	}
+	w.lastState = payload
+	clients := make([]chan sseEvent, 0, len(w.sseClients))
+	for ch := range w.sseClients {
+		clients = append(clients, ch)
+	}
+	w.sseMu.Unlock()
+
+	ev := sseEvent{event: "state", data: payload}
+	for _, ch := range clients {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (w *WebUI) broadcast(ev sseEvent) {
+	w.sseMu.Lock()
+	clients := make([]chan sseEvent, 0, len(w.sseClients))
+	for ch := range w.sseClients {
+		clients = append(clients, ch)
+	}
+	w.sseMu.Unlock()
+
+	for _, ch := range clients {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (w *WebUI) handleEvents(rw http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		rw.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	flusher, ok := rw.(http.Flusher)
+	if !ok {
+		http.Error(rw, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	_ = http.NewResponseController(rw).SetWriteDeadline(time.Time{})
+
+	rw.Header().Set("Content-Type", "text/event-stream")
+	rw.Header().Set("Cache-Control", "no-cache")
+	rw.Header().Set("Connection", "keep-alive")
+	rw.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan sseEvent, 64)
+	w.sseMu.Lock()
+	w.sseClients[ch] = struct{}{}
+	w.sseMu.Unlock()
+	defer func() {
+		w.sseMu.Lock()
+		delete(w.sseClients, ch)
+		w.sseMu.Unlock()
+	}()
+
+	rw.WriteHeader(http.StatusOK)
+	if initData, err := json.Marshal(w.mgr.Config()); err == nil {
+		if _, err := fmt.Fprintf(rw, "event: state\ndata: %s\n\n", initData); err != nil {
+			return
+		}
+	}
+	flusher.Flush()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-w.closedCh:
+			return
+		case ev := <-ch:
+			if _, err := fmt.Fprintf(rw, "event: %s\ndata: %s\n\n", ev.event, ev.data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprint(rw, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 func (w *WebUI) handleAudit(rw http.ResponseWriter, r *http.Request) {
@@ -318,6 +492,9 @@ const webUIHTML = `<!DOCTYPE html>
   .badge.active { color: var(--accent); border-color: rgba(16,185,129,.4); }
   .badge.ro { color: var(--warn); border-color: rgba(245,158,11,.4); }
   .badge.paused { color: var(--danger); border-color: rgba(239,68,68,.4); }
+  .badge.live { color: var(--accent); border-color: rgba(16,185,129,.4); }
+  .badge.offline { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .latency { font-size: 12px; font-family: ui-monospace, monospace; color: var(--muted); }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
   .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
   label.toggle {
@@ -339,6 +516,8 @@ const webUIHTML = `<!DOCTYPE html>
     padding: 8px 16px; font-weight: 600; cursor: pointer;
   }
   button.secondary { background: #262b38; color: var(--text); }
+  button.pause-btn { background: var(--danger); color: #fff; }
+  button.pause-btn.is-paused { background: var(--accent); color: #052e16; }
   .status { font-size: 13px; color: var(--muted); min-height: 20px; }
   .status.err { color: var(--danger); }
   .table-wrap { overflow-x: auto; }
@@ -356,8 +535,11 @@ const webUIHTML = `<!DOCTYPE html>
     <div class="title-group">
       <h1>tether Policy &amp; Audit</h1>
       <span id="mode_badge" class="badge active">Active</span>
+      <span id="sse_status" class="badge offline">Connecting…</span>
+      <span id="latency_badge" class="latency">-- ms</span>
     </div>
     <div class="actions">
+      <button type="button" class="pause-btn" id="btn_pause">Pause</button>
       <button type="button" class="secondary" id="btn_reload">Reload Disk</button>
       <button type="button" id="btn_save">Save</button>
     </div>
@@ -439,6 +621,25 @@ function updateBadge(paused, ro) {
   if (paused) { b.textContent = 'Paused'; b.className = 'badge paused'; }
   else if (ro) { b.textContent = 'Read-Only'; b.className = 'badge ro'; }
   else { b.textContent = 'Full Control'; b.className = 'badge active'; }
+
+  const pb = document.getElementById('btn_pause');
+  if (pb) {
+    pb.textContent = paused ? 'Resume' : 'Pause';
+    pb.className = paused ? 'pause-btn is-paused' : 'pause-btn';
+    pb.setAttribute('aria-pressed', paused ? 'true' : 'false');
+  }
+}
+
+function setLatency(ms) {
+  const el = document.getElementById('latency_badge');
+  if (el) el.textContent = Math.max(0, Math.round(ms)) + ' ms';
+}
+
+function setSSEStatus(text, live) {
+  const el = document.getElementById('sse_status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = live ? 'badge live' : 'badge offline';
 }
 
 function applyCfg(c) {
@@ -466,9 +667,25 @@ async function readErr(r, fallback) {
 }
 
 async function loadCfg() {
+  const t0 = performance.now();
   const r = await fetch('/api/config', {headers: hdrs});
+  setLatency(performance.now() - t0);
   if (r.ok) applyCfg(await r.json());
   else setStatus(await readErr(r, 'Failed to load config'), true);
+}
+
+async function togglePause() {
+  const t0 = performance.now();
+  const wantPaused = !document.getElementById('paused').checked;
+  const r = await fetch('/api/pause', {method: 'POST', headers: hdrs, body: JSON.stringify({paused: wantPaused})});
+  setLatency(performance.now() - t0);
+  if (r.ok) {
+    const cfg = await r.json();
+    applyCfg(cfg);
+    setStatus(cfg.paused ? 'Paused.' : 'Resumed.', false);
+  } else {
+    setStatus(await readErr(r, 'Pause toggle failed'), true);
+  }
 }
 
 async function saveCfg() {
@@ -502,8 +719,38 @@ async function reloadCfg() {
   else setStatus(await readErr(r, 'Reload failed'), true);
 }
 
+function buildAuditRow(e) {
+  const tr = document.createElement('tr');
+  const addCell = (text, cls) => {
+    const td = document.createElement('td');
+    if (cls) td.className = cls;
+    td.textContent = text;
+    tr.appendChild(td);
+  };
+  addCell(e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '');
+  addCell(e.tool || '');
+  addCell(e.action || '', 'action-col');
+  addCell(e.allowed ? 'ALLOW' : 'DENY', e.allowed ? 'ok' : 'deny');
+  addCell(e.reason || '');
+  return tr;
+}
+
+function prependAuditRow(e) {
+  const tb = document.getElementById('audit_body');
+  if (tb.firstElementChild && tb.firstElementChild.querySelector('.empty')) {
+    tb.replaceChildren();
+  }
+  tb.insertBefore(buildAuditRow(e), tb.firstChild);
+  const cap = parseInt(document.getElementById('audit_capacity').value, 10) || 100;
+  while (tb.children.length > cap) {
+    tb.removeChild(tb.lastElementChild);
+  }
+}
+
 async function loadAudit() {
+  const t0 = performance.now();
   const r = await fetch('/api/audit', {headers: hdrs});
+  setLatency(performance.now() - t0);
   if (!r.ok) return;
   const rows = (await r.json()).slice().reverse();
   const tb = document.getElementById('audit_body');
@@ -519,22 +766,27 @@ async function loadAudit() {
     return;
   }
   for (const e of rows) {
-    const tr = document.createElement('tr');
-    const addCell = (text, cls) => {
-      const td = document.createElement('td');
-      if (cls) td.className = cls;
-      td.textContent = text;
-      tr.appendChild(td);
-    };
-    addCell(e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '');
-    addCell(e.tool || '');
-    addCell(e.action || '', 'action-col');
-    addCell(e.allowed ? 'ALLOW' : 'DENY', e.allowed ? 'ok' : 'deny');
-    addCell(e.reason || '');
-    tb.appendChild(tr);
+    tb.appendChild(buildAuditRow(e));
   }
 }
 
+function connectEvents() {
+  if (!tok || typeof EventSource === 'undefined') {
+    setSSEStatus('Offline', false);
+    return;
+  }
+  const es = new EventSource('/api/events?token=' + encodeURIComponent(tok));
+  es.onopen = () => setSSEStatus('Live', true);
+  es.onerror = () => setSSEStatus('Reconnecting…', false);
+  es.addEventListener('state', ev => {
+    try { applyCfg(JSON.parse(ev.data)); } catch (_) {}
+  });
+  es.addEventListener('audit', ev => {
+    try { prependAuditRow(JSON.parse(ev.data)); } catch (_) {}
+  });
+}
+
+document.getElementById('btn_pause').addEventListener('click', togglePause);
 document.getElementById('btn_save').addEventListener('click', saveCfg);
 document.getElementById('btn_reload').addEventListener('click', reloadCfg);
 document.getElementById('btn_refresh_audit').addEventListener('click', loadAudit);
@@ -543,6 +795,7 @@ document.getElementById('read_only').addEventListener('change', () => updateBadg
 
 loadCfg();
 loadAudit();
+connectEvents();
 </script>
 </body>
 </html>

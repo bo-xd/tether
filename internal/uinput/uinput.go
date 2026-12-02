@@ -89,6 +89,7 @@ type InputEvent struct {
 type Device struct {
 	file          *os.File
 	DryRun        bool
+	Fast          bool
 	Events        []InputEvent
 	Pasted        []rune
 	copyClipboard func(string) error
@@ -97,6 +98,8 @@ type Device struct {
 	cursorY       int32
 	Speed         float64
 	AbortCheck    func() error
+	OnMove        func(x, y int32)
+	OnClick       func(x, y int32)
 }
 
 func (d *Device) checkAbort() error {
@@ -279,6 +282,9 @@ const defaultTypeDelayMs = 48
 
 // TypeText types an ASCII string via virtual keyboard events with human-like pacing.
 func (d *Device) TypeText(text string) error {
+	if d.Fast {
+		return d.TypeTextWithDelay(text, 0)
+	}
 	return d.TypeTextWithDelay(text, defaultTypeDelayMs)
 }
 
@@ -354,9 +360,13 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 			return err
 		}
 		if !d.DryRun {
-			// Varied key hold duration (22-62 ms) for natural keystroke entropy.
-			hold := 22 + rand.Intn(21) + rand.Intn(21)
-			d.scaledSleep(hold)
+			if d.Fast {
+				time.Sleep(time.Millisecond)
+			} else {
+				// Varied key hold duration (22-62 ms) for natural keystroke entropy.
+				hold := 22 + rand.Intn(21) + rand.Intn(21)
+				d.scaledSleep(hold)
+			}
 		}
 		if err := d.emit(EvKey, km.Code, 0); err != nil {
 			return err
@@ -369,7 +379,7 @@ func (d *Device) TypeTextWithDelay(text string, delayMs int) error {
 		if err := d.sync(); err != nil {
 			return err
 		}
-		if !d.DryRun && delayMs > 0 && i < len(runes)-1 {
+		if !d.DryRun && !d.Fast && delayMs > 0 && i < len(runes)-1 {
 			// Skewed multi-tier human cadence (fast burst / normal / micro-hesitation)
 			// to produce high keystroke timing entropy.
 			roll := rand.Intn(100)
@@ -514,6 +524,9 @@ func (d *Device) MoveRel(dx, dy int32) error {
 		if d.hasCursor {
 			d.cursorX = clampAddInt32(d.cursorX, dx)
 			d.cursorY = clampAddInt32(d.cursorY, dy)
+			if !d.DryRun && d.OnMove != nil {
+				d.OnMove(d.cursorX, d.cursorY)
+			}
 		}
 		return nil
 	}
@@ -560,6 +573,9 @@ func (d *Device) MoveRel(dx, dy int32) error {
 		if d.hasCursor {
 			d.cursorX = clampAddInt32(d.cursorX, stepDX)
 			d.cursorY = clampAddInt32(d.cursorY, stepDY)
+			if !d.DryRun && d.OnMove != nil {
+				d.OnMove(d.cursorX, d.cursorY)
+			}
 		}
 		if !d.DryRun && i < steps {
 			if err := d.checkAbort(); err != nil {
@@ -590,10 +606,31 @@ func cubicEase(delta float64) float64 {
 
 // MoveAbs moves the mouse cursor smoothly to pixel coordinates (x, y) scaled to 0..32767
 // using the cubic polynomial trajectory F(delta) = a*delta^3 + b*delta^2 + c*delta.
+// When Fast is true, it jumps directly in a single EV_ABS + EV_SYN frame.
 // If screenW or screenH <= 0, x/y are used directly.
 func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 	if err := d.checkAbort(); err != nil {
 		return err
+	}
+	if d.Fast {
+		ax := scaleAbs(x, screenW)
+		ay := scaleAbs(y, screenH)
+		if err := d.emit(EvAbs, AbsX, ax); err != nil {
+			return err
+		}
+		if err := d.emit(EvAbs, AbsY, ay); err != nil {
+			return err
+		}
+		if err := d.sync(); err != nil {
+			return err
+		}
+		d.cursorX = x
+		d.cursorY = y
+		d.hasCursor = true
+		if !d.DryRun && d.OnMove != nil {
+			d.OnMove(x, y)
+		}
+		return nil
 	}
 	startX, startY := float64(d.cursorX), float64(d.cursorY)
 	if !d.hasCursor {
@@ -652,6 +689,9 @@ func (d *Device) MoveAbs(x, y, screenW, screenH int32) error {
 		if err := d.sync(); err != nil {
 			return err
 		}
+		if !d.DryRun && d.OnMove != nil {
+			d.OnMove(int32(math.Round(curX)), int32(math.Round(curY)))
+		}
 		if !d.DryRun && i < steps {
 			if err := d.checkAbort(); err != nil {
 				return err
@@ -671,17 +711,34 @@ func (d *Device) ClickAt(x, y, screenW, screenH int32, button string) error {
 	if err := d.MoveAbs(x, y, screenW, screenH); err != nil {
 		return err
 	}
-	if !d.DryRun {
+	if !d.DryRun && !d.Fast {
 		d.scaledSleep(35 + rand.Intn(31)) // 35-65 ms aim settle before click
 	}
 	if err := d.Click(button); err != nil {
 		return err
 	}
-	if !d.DryRun {
+	if !d.DryRun && !d.Fast {
 		// Give the compositor/app time to process focus before subsequent typing.
 		d.scaledSleep(45)
 	}
 	return nil
+}
+
+func resolveButton(button string) (uint16, error) {
+	switch strings.ToLower(strings.TrimSpace(button)) {
+	case "", "left":
+		return BtnLeft, nil
+	case "right":
+		return BtnRight, nil
+	case "middle":
+		return BtnMiddle, nil
+	case "back", "side":
+		return BtnSide, nil
+	case "forward", "extra":
+		return BtnExtra, nil
+	default:
+		return 0, fmt.Errorf("uinput: unknown button %q", button)
+	}
 }
 
 func scaleAbs(v, max int32) int32 {
@@ -708,20 +765,16 @@ func (d *Device) Click(button string) error {
 	if err := d.checkAbort(); err != nil {
 		return err
 	}
-	var btn uint16
-	switch strings.ToLower(strings.TrimSpace(button)) {
-	case "", "left":
-		btn = BtnLeft
-	case "right":
-		btn = BtnRight
-	case "middle":
-		btn = BtnMiddle
-	case "back", "side":
-		btn = BtnSide
-	case "forward", "extra":
-		btn = BtnExtra
-	default:
-		return fmt.Errorf("uinput: unknown button %q", button)
+	btn, err := resolveButton(button)
+	if err != nil {
+		return err
+	}
+	return d.clickCode(btn)
+}
+
+func (d *Device) clickCode(btn uint16) error {
+	if !d.DryRun && d.OnClick != nil && d.hasCursor {
+		d.OnClick(d.cursorX, d.cursorY)
 	}
 	if err := d.emit(EvKey, btn, 1); err != nil {
 		return err
@@ -730,7 +783,80 @@ func (d *Device) Click(button string) error {
 		return err
 	}
 	if !d.DryRun {
+		if d.Fast {
+			time.Sleep(time.Millisecond)
+		} else {
+			d.scaledSleep(20)
+		}
+	}
+	if err := d.emit(EvKey, btn, 0); err != nil {
+		return err
+	}
+	return d.sync()
+}
+
+// DoubleClick performs two rapid clicks of the given mouse button.
+func (d *Device) DoubleClick(button string) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
+	btn, err := resolveButton(button)
+	if err != nil {
+		return err
+	}
+	if err := d.clickCode(btn); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		if d.Fast {
+			time.Sleep(10 * time.Millisecond)
+		} else {
+			d.scaledSleep(40)
+		}
+	}
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
+	return d.clickCode(btn)
+}
+
+// Drag moves to (x1, y1), presses button, moves to (x2, y2), and releases button.
+func (d *Device) Drag(x1, y1, x2, y2, screenW, screenH int32, button string) error {
+	if err := d.checkAbort(); err != nil {
+		return err
+	}
+	btn, err := resolveButton(button)
+	if err != nil {
+		return err
+	}
+	if err := d.MoveAbs(x1, y1, screenW, screenH); err != nil {
+		return err
+	}
+	if !d.DryRun && !d.Fast {
 		d.scaledSleep(20)
+	}
+	if err := d.emit(EvKey, btn, 1); err != nil {
+		return err
+	}
+	if err := d.sync(); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		if d.Fast {
+			time.Sleep(2 * time.Millisecond)
+		} else {
+			d.scaledSleep(20)
+		}
+	}
+	if err := d.MoveAbs(x2, y2, screenW, screenH); err != nil {
+		return err
+	}
+	if !d.DryRun {
+		if d.Fast {
+			time.Sleep(2 * time.Millisecond)
+		} else {
+			d.scaledSleep(20)
+		}
 	}
 	if err := d.emit(EvKey, btn, 0); err != nil {
 		return err

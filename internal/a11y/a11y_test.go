@@ -3,6 +3,7 @@ package a11y
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -322,10 +323,10 @@ func TestQueryTreeEndToEndFiltersVisibilityAndCycles(t *testing.T) {
 	if len(nodes) != 2 {
 		t.Fatalf("expected 2 visible nodes (Sign In + zsh), got %d: %+v", len(nodes), nodes)
 	}
-	if nodes[0].App != "Firefox" || nodes[0].Role != "button" || nodes[0].Name != "Sign In" || nodes[0].CX != 140 || nodes[0].CY != 220 {
+	if nodes[0].App != "Firefox" || nodes[0].Role != "button" || nodes[0].Name != "Sign In" || nodes[0].CX != 140 || nodes[0].CY != 220 || nodes[0].Dest != ":1.10" || nodes[0].Path != "/app/firefox/btn_ok" {
 		t.Fatalf("unexpected first node: %+v", nodes[0])
 	}
-	if nodes[1].App != "kitty" || nodes[1].Name != "zsh" {
+	if nodes[1].App != "kitty" || nodes[1].Name != "zsh" || nodes[1].Dest != ":1.11" || nodes[1].Path != "/app/kitty/term" {
 		t.Fatalf("unexpected second node: %+v", nodes[1])
 	}
 	if getNameCalls.Load() != 0 {
@@ -336,5 +337,107 @@ func TestQueryTreeEndToEndFiltersVisibilityAndCycles(t *testing.T) {
 	filtered, err := QueryTree(nil, Options{App: "fire", Role: "button"})
 	if err != nil || len(filtered) != 1 || filtered[0].Name != "Sign In" {
 		t.Fatalf("QueryTree filtered failed: %v, %+v", err, filtered)
+	}
+}
+
+func TestNodeJSONOmitsEmptyDestPath(t *testing.T) {
+	b, err := json.Marshal(Node{Role: "button", Name: "OK", X: 1, Y: 2, W: 3, H: 4, CX: 2, CY: 4})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	s := string(b)
+	if strings.Contains(s, `"dest"`) || strings.Contains(s, `"path"`) {
+		t.Fatalf("expected empty dest/path to be omitted, got %s", s)
+	}
+
+	b2, err := json.Marshal(Node{Role: "button", Dest: ":1.10", Path: "/btn"})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	s2 := string(b2)
+	if !strings.Contains(s2, `"dest":":1.10"`) || !strings.Contains(s2, `"path":"/btn"`) {
+		t.Fatalf("expected dest/path in JSON, got %s", s2)
+	}
+}
+
+func TestDoActionAndGrabFocus(t *testing.T) {
+	var lastActionIdx atomic.Int32
+	lastActionIdx.Store(-1)
+	var focusResult atomic.Bool
+	focusResult.Store(true)
+
+	a11yAddr := startMockDBusBus(t, func(msg *tray.DBusMessage) (string, []any, error) {
+		if msg.Destination != ":1.10" || msg.Path != "/app/btn" {
+			return "", nil, errors.New("not found")
+		}
+		switch {
+		case msg.Interface == "org.freedesktop.DBus.Properties" && msg.Member == "Get":
+			return "v", []any{tray.Variant{Sig: "i", Value: int32(2)}}, nil
+		case msg.Interface == "org.a11y.atspi.Action" && msg.Member == "GetName":
+			var idx int32
+			if err := tray.UnmarshalBody(msg.Signature, msg.Body, &idx); err != nil {
+				return "", nil, err
+			}
+			switch idx {
+			case 0:
+				return "s", []any{"click"}, nil
+			case 1:
+				return "s", []any{"press"}, nil
+			default:
+				return "", nil, errors.New("index out of range")
+			}
+		case msg.Interface == "org.a11y.atspi.Action" && msg.Member == "DoAction":
+			var idx int32
+			if err := tray.UnmarshalBody(msg.Signature, msg.Body, &idx); err != nil {
+				return "", nil, err
+			}
+			lastActionIdx.Store(idx)
+			return "b", []any{true}, nil
+		case msg.Interface == "org.a11y.atspi.Component" && msg.Member == "GrabFocus":
+			return "b", []any{focusResult.Load()}, nil
+		default:
+			return "", nil, errors.New("unknown method")
+		}
+	})
+
+	sessAddr := startMockDBusBus(t, func(msg *tray.DBusMessage) (string, []any, error) {
+		if msg.Interface == "org.a11y.Bus" && msg.Member == "GetAddress" {
+			return "s", []any{a11yAddr}, nil
+		}
+		return "", nil, errors.New("unexpected session call")
+	})
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", sessAddr)
+
+	if err := DoAction(context.Background(), "", "/app/btn", "click"); err == nil {
+		t.Fatal("expected error for empty dest")
+	}
+	if err := DoAction(context.Background(), ":1.10", "/app/btn", "press"); err != nil {
+		t.Fatalf("DoAction(press) failed: %v", err)
+	}
+	if lastActionIdx.Load() != 1 {
+		t.Fatalf("expected action index 1 for press, got %d", lastActionIdx.Load())
+	}
+
+	lastActionIdx.Store(-1)
+	if err := DoAction(context.Background(), ":1.10", "/app/btn", ""); err != nil {
+		t.Fatalf("DoAction(default) failed: %v", err)
+	}
+	if lastActionIdx.Load() != 0 {
+		t.Fatalf("expected action index 0 for default, got %d", lastActionIdx.Load())
+	}
+
+	if err := DoAction(context.Background(), ":1.10", "/app/btn", "nonexistent"); err == nil || !strings.Contains(err.Error(), "click") {
+		t.Fatalf("expected error listing available actions, got %v", err)
+	}
+
+	if err := GrabFocus(context.Background(), "", "/app/btn"); err == nil {
+		t.Fatal("expected error for empty dest in GrabFocus")
+	}
+	if err := GrabFocus(context.Background(), ":1.10", "/app/btn"); err != nil {
+		t.Fatalf("GrabFocus failed: %v", err)
+	}
+	focusResult.Store(false)
+	if err := GrabFocus(context.Background(), ":1.10", "/app/btn"); err == nil {
+		t.Fatal("expected error when GrabFocus returns false")
 	}
 }

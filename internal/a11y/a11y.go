@@ -34,6 +34,8 @@ type Node struct {
 	H    int32  `json:"h"`
 	CX   int32  `json:"cx"`
 	CY   int32  `json:"cy"`
+	Dest string `json:"dest,omitempty"`
+	Path string `json:"path,omitempty"`
 }
 
 // Options configures AT-SPI2 tree traversal.
@@ -157,27 +159,66 @@ func closeOnCancel(ctx context.Context, c io.Closer) func() {
 	}
 }
 
-// QueryTree connects to the session AT-SPI2 bus and returns visible UI elements with screen coordinates.
-func QueryTree(parentCtx context.Context, opts Options) ([]Node, error) {
+// dialATSPIBus resolves the AT-SPI2 bus address via the session bus and returns a connected DBusConn.
+func dialATSPIBus(parentCtx context.Context) (context.Context, context.CancelFunc, *tray.DBusConn, func() error, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if err := parentCtx.Err(); err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
 	ctx := parentCtx
+	cancel := func() {}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(parentCtx, defaultQueryWait)
-		defer cancel()
 	}
 	wrapCtxErr := func() error {
 		if err := parentCtx.Err(); err != nil {
 			return err
 		}
-		return fmt.Errorf("a11y: query timed out after %v: %w", defaultQueryWait, ctx.Err())
+		return fmt.Errorf("a11y: operation timed out after %v: %w", defaultQueryWait, ctx.Err())
 	}
 
+	sess, err := tray.DialSessionBus()
+	if err != nil {
+		cancel()
+		return nil, nil, nil, nil, fmt.Errorf("a11y: session dbus: %w", err)
+	}
+	stopSessWatch := closeOnCancel(ctx, sess)
+
+	addrMsg, err := sess.Call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "")
+	stopSessWatch()
+	_ = sess.Close()
+	if err != nil {
+		cancel()
+		if ctx.Err() != nil {
+			return nil, nil, nil, nil, wrapCtxErr()
+		}
+		return nil, nil, nil, nil, fmt.Errorf("a11y: GetAddress: %w (is AT-SPI2 / at-spi-bus-launcher active?)", err)
+	}
+	var a11yAddr string
+	if err := tray.UnmarshalBody(addrMsg.Signature, addrMsg.Body, &a11yAddr); err != nil {
+		cancel()
+		return nil, nil, nil, nil, fmt.Errorf("a11y: decode address: %w", err)
+	}
+	if a11yAddr == "" {
+		cancel()
+		return nil, nil, nil, nil, fmt.Errorf("a11y: empty AT-SPI2 bus address")
+	}
+
+	bus, err := tray.DialAddress(a11yAddr)
+	if err != nil {
+		cancel()
+		if ctx.Err() != nil {
+			return nil, nil, nil, nil, wrapCtxErr()
+		}
+		return nil, nil, nil, nil, fmt.Errorf("a11y: dial AT-SPI2 bus: %w", err)
+	}
+	return ctx, cancel, bus, wrapCtxErr, nil
+}
+
+// QueryTree connects to the session AT-SPI2 bus and returns visible UI elements with screen coordinates.
+func QueryTree(parentCtx context.Context, opts Options) ([]Node, error) {
 	if opts.MaxDepth <= 0 {
 		opts.MaxDepth = 12
 	}
@@ -185,39 +226,139 @@ func QueryTree(parentCtx context.Context, opts Options) ([]Node, error) {
 		opts.MaxItems = 80
 	}
 
-	sess, err := tray.DialSessionBus()
+	ctx, cancel, bus, _, err := dialATSPIBus(parentCtx)
 	if err != nil {
-		return nil, fmt.Errorf("a11y: session dbus: %w", err)
+		return nil, err
 	}
-	defer sess.Close()
-	stopSessWatch := closeOnCancel(ctx, sess)
-	defer stopSessWatch()
-
-	addrMsg, err := sess.Call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "")
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, wrapCtxErr()
-		}
-		return nil, fmt.Errorf("a11y: GetAddress: %w (is AT-SPI2 / at-spi-bus-launcher active?)", err)
-	}
-	var a11yAddr string
-	if err := tray.UnmarshalBody(addrMsg.Signature, addrMsg.Body, &a11yAddr); err != nil {
-		return nil, fmt.Errorf("a11y: decode address: %w", err)
-	}
-	if a11yAddr == "" {
-		return nil, fmt.Errorf("a11y: empty AT-SPI2 bus address")
-	}
-
-	bus, err := tray.DialAddress(a11yAddr)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, wrapCtxErr()
-		}
-		return nil, fmt.Errorf("a11y: dial AT-SPI2 bus: %w", err)
-	}
+	defer cancel()
 	defer bus.Close()
 
 	return queryBusTree(ctx, parentCtx, bus, opts)
+}
+
+// DoAction invokes an AT-SPI2 action (e.g. "click", "press", or "" for the default action 0)
+// on the accessible object identified by (dest, path), reusing a single D-Bus connection.
+func DoAction(parentCtx context.Context, dest, path, actionName string) error {
+	if strings.TrimSpace(dest) == "" || strings.TrimSpace(path) == "" {
+		return fmt.Errorf("a11y: DoAction requires non-empty dest and path")
+	}
+	ctx, cancel, bus, wrapCtxErr, err := dialATSPIBus(parentCtx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer bus.Close()
+	stopBusWatch := closeOnCancel(ctx, bus)
+	defer stopBusWatch()
+
+	if err := doActionOnBus(bus, dest, tray.ObjectPath(path), actionName); err != nil {
+		if ctx.Err() != nil {
+			return wrapCtxErr()
+		}
+		return err
+	}
+	return nil
+}
+
+// GrabFocus focuses the accessible object identified by (dest, path) via
+// org.a11y.atspi.Component.GrabFocus.
+func GrabFocus(parentCtx context.Context, dest, path string) error {
+	if strings.TrimSpace(dest) == "" || strings.TrimSpace(path) == "" {
+		return fmt.Errorf("a11y: GrabFocus requires non-empty dest and path")
+	}
+	ctx, cancel, bus, wrapCtxErr, err := dialATSPIBus(parentCtx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer bus.Close()
+	stopBusWatch := closeOnCancel(ctx, bus)
+	defer stopBusWatch()
+
+	if err := grabFocusOnBus(bus, dest, tray.ObjectPath(path)); err != nil {
+		if ctx.Err() != nil {
+			return wrapCtxErr()
+		}
+		return err
+	}
+	return nil
+}
+
+func doActionOnBus(bus *tray.DBusConn, dest string, path tray.ObjectPath, actionName string) error {
+	nMsg, err := bus.Call(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", "org.a11y.atspi.Action", "NActions")
+	if err != nil {
+		return fmt.Errorf("a11y: get NActions on %s%s: %w", dest, path, err)
+	}
+	var v tray.Variant
+	if err := tray.UnmarshalBody(nMsg.Signature, nMsg.Body, &v); err != nil {
+		return fmt.Errorf("a11y: decode NActions: %w", err)
+	}
+	var nActions int32
+	switch n := v.Value.(type) {
+	case int32:
+		nActions = n
+	case uint32:
+		nActions = int32(n)
+	default:
+		return fmt.Errorf("a11y: unexpected NActions type %T", v.Value)
+	}
+	if nActions <= 0 {
+		return fmt.Errorf("a11y: no actions available on %s%s", dest, path)
+	}
+
+	target := strings.TrimSpace(actionName)
+	idx := int32(-1)
+	var available []string
+	if target == "" {
+		idx = 0
+	} else {
+		for i := int32(0); i < nActions; i++ {
+			nameMsg, err := bus.Call(dest, path, "org.a11y.atspi.Action", "GetName", "i", i)
+			if err != nil {
+				continue
+			}
+			var name string
+			if err := tray.UnmarshalBody(nameMsg.Signature, nameMsg.Body, &name); err != nil {
+				continue
+			}
+			available = append(available, name)
+			if strings.EqualFold(strings.TrimSpace(name), target) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("a11y: action %q not found on %s%s (available: %v)", actionName, dest, path, available)
+		}
+	}
+
+	resMsg, err := bus.Call(dest, path, "org.a11y.atspi.Action", "DoAction", "i", idx)
+	if err != nil {
+		return fmt.Errorf("a11y: DoAction(%d) on %s%s: %w", idx, dest, path, err)
+	}
+	var ok bool
+	if err := tray.UnmarshalBody(resMsg.Signature, resMsg.Body, &ok); err != nil {
+		return fmt.Errorf("a11y: decode DoAction result: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("a11y: DoAction(%q, index=%d) returned false on %s%s", actionName, idx, dest, path)
+	}
+	return nil
+}
+
+func grabFocusOnBus(bus *tray.DBusConn, dest string, path tray.ObjectPath) error {
+	resMsg, err := bus.Call(dest, path, "org.a11y.atspi.Component", "GrabFocus", "")
+	if err != nil {
+		return fmt.Errorf("a11y: GrabFocus on %s%s: %w", dest, path, err)
+	}
+	var ok bool
+	if err := tray.UnmarshalBody(resMsg.Signature, resMsg.Body, &ok); err != nil {
+		return fmt.Errorf("a11y: decode GrabFocus result: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("a11y: GrabFocus returned false on %s%s", dest, path)
+	}
+	return nil
 }
 
 func queryBusTree(ctx, parentCtx context.Context, bus *tray.DBusConn, opts Options) ([]Node, error) {
@@ -306,6 +447,8 @@ func walkNode(ctx context.Context, bus *tray.DBusConn, appName string, ref acces
 							H:    rect.H,
 							CX:   int32(int64(rect.X) + int64(rect.W)/2),
 							CY:   int32(int64(rect.Y) + int64(rect.H)/2),
+							Dest: ref.Dest,
+							Path: string(ref.Path),
 						})
 						if len(*out) >= opts.MaxItems {
 							return

@@ -3,6 +3,7 @@ package screen
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -226,5 +227,66 @@ func TestCaptureRegionScaleValidationAndBoxDownscale(t *testing.T) {
 	scaled := scaleImage(src, 0.5).(*image.RGBA)
 	if scaled.RGBAAt(0, 0).R == 0 {
 		t.Fatalf("expected box-averaged pixel (0,0) to retain odd-column stroke, got 0")
+	}
+}
+
+func makeTestPPM(w, h int, fill color.RGBA, comment string) []byte {
+	var buf bytes.Buffer
+	if comment != "" {
+		fmt.Fprintf(&buf, "P6\n# %s\n%d %d\n255\n", comment, w, h)
+	} else {
+		fmt.Fprintf(&buf, "P6\n%d %d\n255\n", w, h)
+	}
+	for i := 0; i < w*h; i++ {
+		buf.WriteByte(fill.R)
+		buf.WriteByte(fill.G)
+		buf.WriteByte(fill.B)
+	}
+	return buf.Bytes()
+}
+
+func TestPPMParseDecodeAndDiff(t *testing.T) {
+	ppm1 := makeTestPPM(10, 10, color.RGBA{R: 10, G: 20, B: 30, A: 255}, "grim test")
+	img, err := decodePPM(ppm1)
+	if err != nil {
+		t.Fatalf("decodePPM failed: %v", err)
+	}
+	rgba := img.(*image.RGBA)
+	if rgba.Bounds().Dx() != 10 || rgba.Bounds().Dy() != 10 {
+		t.Fatalf("unexpected PPM bounds: %v", rgba.Bounds())
+	}
+	if got := rgba.RGBAAt(5, 5); got != (color.RGBA{R: 10, G: 20, B: 30, A: 255}) {
+		t.Fatalf("unexpected decoded pixel: %+v", got)
+	}
+
+	if ppmFramesDiffer(ppm1, ppm1) {
+		t.Fatal("identical PPM frames should not differ")
+	}
+
+	// Small noise (<= 3 per channel) should be ignored.
+	ppmNoise := makeTestPPM(10, 10, color.RGBA{R: 12, G: 21, B: 28, A: 255}, "")
+	if ppmFramesDiffer(ppm1, ppmNoise) {
+		t.Fatal("sub-threshold PPM noise should not trigger diff")
+	}
+
+	// Real change across >= 8 pixels should trigger diff.
+	ppmChanged := append([]byte(nil), ppm1...)
+	hdrLen := len(ppmChanged) - 10*10*3
+	for p := 0; p < 10; p++ {
+		ppmChanged[hdrLen+p*3] = 200
+	}
+	if !ppmFramesDiffer(ppm1, ppmChanged) {
+		t.Fatal("expected changed PPM pixels to trigger diff")
+	}
+
+	// Different dimensions should trigger diff.
+	ppmResized := makeTestPPM(12, 10, color.RGBA{R: 10, G: 20, B: 30, A: 255}, "")
+	if !ppmFramesDiffer(ppm1, ppmResized) {
+		t.Fatal("expected different-dimension PPM frames to differ")
+	}
+
+	// Invalid PPM returns error.
+	if _, err := decodePPM([]byte("P5\n2 2\n255\n1234")); err == nil {
+		t.Fatal("expected error for P5 non-P6 PPM")
 	}
 }

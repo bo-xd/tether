@@ -98,24 +98,18 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 		region = fmt.Sprintf("%d,%d %dx%d", x, y, w, h)
 	}
 
-	grab := func(gctx context.Context) ([]byte, error) {
-		if opts.GrimFunc != nil {
-			return opts.GrimFunc(gctx, region)
+	var img image.Image
+	if opts.GrimFunc == nil && opts.WaitChange {
+		ppmBytes, err := runGrimFormat(ctx, region, "ppm")
+		if err != nil {
+			return Result{}, err
 		}
-		return runGrim(gctx, region)
-	}
-
-	pngBytes, err := grab(ctx)
-	if err != nil {
-		return Result{}, err
-	}
-	if opts.WaitChange {
 		timeoutMs := opts.ChangeTimeoutMs
 		if timeoutMs <= 0 {
 			timeoutMs = 5000
 		}
 		deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-		baseline := pngBytes
+		baseline := ppmBytes
 		for {
 			rem := time.Until(deadline)
 			if rem <= 0 {
@@ -130,14 +124,65 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 				return Result{}, ctx.Err()
 			case <-time.After(wait):
 			}
-			next, err := grab(ctx)
+			next, err := runGrimFormat(ctx, region, "ppm")
 			if err != nil {
 				return Result{}, err
 			}
-			if !bytes.Equal(next, baseline) {
-				pngBytes = next
+			if ppmFramesDiffer(baseline, next) {
+				ppmBytes = next
 				break
 			}
+		}
+		img, err = decodePPM(ppmBytes)
+		if err != nil {
+			return Result{}, fmt.Errorf("screen: decode grim ppm: %w", err)
+		}
+	} else {
+		grab := func(gctx context.Context) ([]byte, error) {
+			if opts.GrimFunc != nil {
+				return opts.GrimFunc(gctx, region)
+			}
+			return runGrim(gctx, region)
+		}
+
+		pngBytes, err := grab(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+		if opts.WaitChange {
+			timeoutMs := opts.ChangeTimeoutMs
+			if timeoutMs <= 0 {
+				timeoutMs = 5000
+			}
+			deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+			baseline := pngBytes
+			for {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					break
+				}
+				wait := 120 * time.Millisecond
+				if rem < wait {
+					wait = rem
+				}
+				select {
+				case <-ctx.Done():
+					return Result{}, ctx.Err()
+				case <-time.After(wait):
+				}
+				next, err := grab(ctx)
+				if err != nil {
+					return Result{}, err
+				}
+				if !bytes.Equal(next, baseline) {
+					pngBytes = next
+					break
+				}
+			}
+		}
+		img, err = png.Decode(bytes.NewReader(pngBytes))
+		if err != nil {
+			return Result{}, fmt.Errorf("screen: decode grim png: %w", err)
 		}
 	}
 
@@ -151,11 +196,6 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 				originX, originY, logicalW, logicalH = x, y, w, h
 			}
 		}
-	}
-
-	img, err := png.Decode(bytes.NewReader(pngBytes))
-	if err != nil {
-		return Result{}, fmt.Errorf("screen: decode grim png: %w", err)
 	}
 
 	appliedScale := 1.0
@@ -213,6 +253,10 @@ func Capture(ctx context.Context, opts Options) (Result, error) {
 }
 
 func runGrim(ctx context.Context, region string) ([]byte, error) {
+	return runGrimFormat(ctx, region, "png")
+}
+
+func runGrimFormat(ctx context.Context, region, format string) ([]byte, error) {
 	grimPath := "/usr/bin/grim"
 	if info, err := os.Stat(grimPath); err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
 		p, lErr := exec.LookPath("grim")
@@ -230,7 +274,7 @@ func runGrim(ctx context.Context, region string) ([]byte, error) {
 	if region != "" {
 		args = append(args, "-g", region)
 	}
-	args = append(args, "-t", "png", "-")
+	args = append(args, "-t", format, "-")
 
 	cmd := exec.CommandContext(ctx, grimPath, args...)
 	var stdout, stderr bytes.Buffer
@@ -240,6 +284,131 @@ func runGrim(ctx context.Context, region string) ([]byte, error) {
 		return nil, fmt.Errorf("screen: grim failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+func isPPMWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// parsePPM parses a binary P6 PPM image into dimensions and raw RGB24 pixel bytes.
+func parsePPM(data []byte) (w, h int, pixels []byte, err error) {
+	i := 0
+	n := len(data)
+	nextToken := func() (string, error) {
+		for i < n {
+			if isPPMWhitespace(data[i]) {
+				i++
+				continue
+			}
+			if data[i] == '#' {
+				for i < n && data[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			break
+		}
+		start := i
+		for i < n && !isPPMWhitespace(data[i]) && data[i] != '#' {
+			i++
+		}
+		if start == i {
+			return "", errors.New("unexpected EOF in PPM header")
+		}
+		return string(data[start:i]), nil
+	}
+
+	magic, err := nextToken()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if magic != "P6" {
+		return 0, 0, nil, fmt.Errorf("unsupported PPM magic %q", magic)
+	}
+	wTok, err := nextToken()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	hTok, err := nextToken()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	maxTok, err := nextToken()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	w, err = strconv.Atoi(wTok)
+	if err != nil || w <= 0 {
+		return 0, 0, nil, fmt.Errorf("invalid PPM width %q", wTok)
+	}
+	h, err = strconv.Atoi(hTok)
+	if err != nil || h <= 0 {
+		return 0, 0, nil, fmt.Errorf("invalid PPM height %q", hTok)
+	}
+	maxVal, err := strconv.Atoi(maxTok)
+	if err != nil || maxVal <= 0 || maxVal > 255 {
+		return 0, 0, nil, fmt.Errorf("unsupported PPM maxval %q", maxTok)
+	}
+	if i >= n || !isPPMWhitespace(data[i]) {
+		return 0, 0, nil, errors.New("missing whitespace after PPM maxval")
+	}
+	i++ // single whitespace byte before binary RGB data
+	need := w * h * 3
+	if len(data)-i < need {
+		return 0, 0, nil, fmt.Errorf("truncated PPM pixel data: got %d, want %d", len(data)-i, need)
+	}
+	return w, h, data[i : i+need], nil
+}
+
+func decodePPM(data []byte) (image.Image, error) {
+	w, h, pix, err := parsePPM(data)
+	if err != nil {
+		return nil, err
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		srcRow := y * w * 3
+		dstRow := y * img.Stride
+		for x := 0; x < w; x++ {
+			si := srcRow + x*3
+			di := dstRow + x*4
+			img.Pix[di+0] = pix[si+0]
+			img.Pix[di+1] = pix[si+1]
+			img.Pix[di+2] = pix[si+2]
+			img.Pix[di+3] = 255
+		}
+	}
+	return img, nil
+}
+
+// ppmFramesDiffer compares two PPM frames using a small per-channel noise threshold
+// and minimum changed pixel count so subpixel jitter doesn't false-trigger.
+func ppmFramesDiffer(a, b []byte) bool {
+	w1, h1, pixA, err1 := parsePPM(a)
+	w2, h2, pixB, err2 := parsePPM(b)
+	if err1 != nil || err2 != nil || w1 != w2 || h1 != h2 {
+		return !bytes.Equal(a, b)
+	}
+	const channelThreshold = 3
+	minChanged := 8
+	if w1*h1 < 64 {
+		minChanged = 1
+	}
+	changed := 0
+	for i := 0; i < len(pixA); i += 3 {
+		dr := int(pixA[i+0]) - int(pixB[i+0])
+		dg := int(pixA[i+1]) - int(pixB[i+1])
+		db := int(pixA[i+2]) - int(pixB[i+2])
+		if dr < -channelThreshold || dr > channelThreshold ||
+			dg < -channelThreshold || dg > channelThreshold ||
+			db < -channelThreshold || db > channelThreshold {
+			changed++
+			if changed >= minChanged {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func activeWindowRegion(ctx context.Context) (string, error) {

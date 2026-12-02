@@ -14,6 +14,7 @@ import (
 
 	"tether/internal/a11y"
 	"tether/internal/policy"
+	"tether/internal/screen"
 )
 
 func TestMCPRoundTripAndPolicy(t *testing.T) {
@@ -471,6 +472,10 @@ func TestMCPRequiredArgValidation(t *testing.T) {
 		{"cdp_navigate", `{"url":""}`, "url is required"},
 		{"cdp_eval", `{"expression":"  "}`, "expression is required"},
 		{"cdp_click", `{}`, "requires selector or both x and y"},
+		{"cdp_type", `{"text":""}`, "text is required"},
+		{"cdp_press_key", `{"key":" "}`, "key is required"},
+		{"cdp_wait", `{}`, "requires selector or expression"},
+		{"a11y_act", `{}`, "requires ref or both dest and path"},
 	}
 	for _, tc := range cases {
 		res := srv.callTool(context.Background(), toolCallParams{
@@ -480,5 +485,82 @@ func TestMCPRequiredArgValidation(t *testing.T) {
 		if !res.IsError || !strings.Contains(res.Content[0].Text, tc.want) {
 			t.Fatalf("%s(%s): expected error %q, got %+v", tc.name, tc.args, tc.want, res)
 		}
+	}
+}
+
+func TestMCPFluencyToolsAndRefs(t *testing.T) {
+	pm, err := policy.LoadOrCreate(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+	srv := NewServerWithPolicy(pm)
+	srv.TraySocket = ""
+	defer srv.closeAll()
+
+	defs := toolDefinitions()
+	have := map[string]bool{}
+	for _, d := range defs {
+		have[d.Name] = true
+	}
+	for _, want := range []string{"input_double_click", "input_drag", "a11y_act", "cdp_type", "cdp_press_key", "cdp_scroll", "cdp_wait"} {
+		if !have[want] {
+			t.Fatalf("toolDefinitions missing %s", want)
+		}
+	}
+
+	// Fast double-click & drag dry runs
+	res := srv.callTool(context.Background(), toolCallParams{
+		Name:      "input_double_click",
+		Arguments: json.RawMessage(`{"button":"left","fast":true,"dry_run":true}`),
+	})
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"dry_run":true`) {
+		t.Fatalf("input_double_click dry_run failed: %+v", res)
+	}
+
+	res = srv.callTool(context.Background(), toolCallParams{
+		Name:      "input_drag",
+		Arguments: json.RawMessage(`{"x":10,"y":20,"x2":100,"y2":200,"screen_w":1920,"screen_h":1080,"fast":true,"dry_run":true}`),
+	})
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"dry_run":true`) {
+		t.Fatalf("input_drag dry_run failed: %+v", res)
+	}
+
+	// Element ref resolution for input_click_at
+	withRefs := srv.setA11yRefs([]a11y.Node{{App: "app", Role: "button", Name: "OK", CX: 320, CY: 240}})
+	if len(withRefs) != 1 || withRefs[0].Ref != "e1" {
+		t.Fatalf("unexpected refs: %+v", withRefs)
+	}
+	res = srv.callTool(context.Background(), toolCallParams{
+		Name:      "input_click_at",
+		Arguments: json.RawMessage(`{"ref":"e1","screen_w":1920,"screen_h":1080,"fast":true,"dry_run":true}`),
+	})
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"dry_run":true`) {
+		t.Fatalf("input_click_at by ref failed: %+v", res)
+	}
+
+	// Unknown ref returns error
+	res = srv.callTool(context.Background(), toolCallParams{
+		Name:      "a11y_act",
+		Arguments: json.RawMessage(`{"ref":"e99"}`),
+	})
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "unknown a11y ref") {
+		t.Fatalf("expected unknown a11y ref error, got %+v", res)
+	}
+
+	// coord_space=screen_capture auto-scaling
+	srv.setLastScreen(screen.Result{
+		Width:         960,
+		Height:        540,
+		LogicalWidth:  1920,
+		LogicalHeight: 1080,
+		OriginX:       100,
+		OriginY:       50,
+	})
+	res = srv.callTool(context.Background(), toolCallParams{
+		Name:      "input_click_at",
+		Arguments: json.RawMessage(`{"x":100,"y":100,"coord_space":"screen_capture","screen_w":2020,"screen_h":1130,"fast":true,"dry_run":true}`),
+	})
+	if res.IsError || !strings.Contains(res.Content[0].Text, `"dry_run":true`) {
+		t.Fatalf("input_click_at coord_space=screen_capture failed: %+v", res)
 	}
 }

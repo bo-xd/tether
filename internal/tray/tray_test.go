@@ -642,3 +642,281 @@ func TestControlSocketSafetyAndLifecycle(t *testing.T) {
 		t.Fatal("RunWithOptions did not exit after ctx cancel")
 	}
 }
+
+func readSSEEvent(t *testing.T, br *bufio.Reader) (event, data string) {
+	t.Helper()
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE line: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if event != "" || data != "" {
+				return event, data
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "event:"); ok {
+			event = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
+			data = strings.TrimSpace(v)
+		}
+	}
+}
+
+func TestWebUISSEAndPause(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	mgr, err := policy.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	var changed atomic.Int32
+	ui, err := NewWebUI(mgr, func() { changed.Add(1) })
+	if err != nil {
+		t.Fatalf("NewWebUI: %v", err)
+	}
+	if err := ui.Start(); err != nil {
+		t.Fatalf("ui.Start: %v", err)
+	}
+	defer ui.Close()
+
+	baseURL, _, _ := strings.Cut(ui.URL(), "/?")
+
+	// 1. Unauthenticated SSE request must fail with 401.
+	resp, err := http.Get(baseURL + "/api/events")
+	if err != nil {
+		t.Fatalf("GET /api/events: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/events, got %d", resp.StatusCode)
+	}
+
+	// 2. Authenticated SSE stream receives initial state, POST /api/pause updates, and audit events.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/events?token="+ui.Token(), nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/events, got %d", sseResp.StatusCode)
+	}
+	if ct := sseResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+	}
+
+	br := bufio.NewReader(sseResp.Body)
+	ev, data := readSSEEvent(t, br)
+	if ev != "state" {
+		t.Fatalf("expected initial state event, got %q (%s)", ev, data)
+	}
+	var initCfg policy.Config
+	if err := json.Unmarshal([]byte(data), &initCfg); err != nil || initCfg.Paused {
+		t.Fatalf("unexpected initial state payload: err=%v cfg=%+v", err, initCfg)
+	}
+
+	// POST /api/pause with explicit paused=true.
+	pReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/pause", strings.NewReader(`{"paused":true}`))
+	pReq.Header.Set("X-Session-Token", ui.Token())
+	pResp, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatalf("POST /api/pause: %v", err)
+	}
+	var pausedCfg policy.Config
+	_ = json.NewDecoder(pResp.Body).Decode(&pausedCfg)
+	_ = pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !pausedCfg.Paused {
+		t.Fatalf("expected paused=true after POST /api/pause, status=%d cfg=%+v", pResp.StatusCode, pausedCfg)
+	}
+
+	ev, data = readSSEEvent(t, br)
+	if ev != "state" {
+		t.Fatalf("expected state event after pause, got %q", ev)
+	}
+	var sseCfg policy.Config
+	if err := json.Unmarshal([]byte(data), &sseCfg); err != nil || !sseCfg.Paused {
+		t.Fatalf("expected paused=true in SSE state event, got err=%v cfg=%+v", err, sseCfg)
+	}
+
+	// POST /api/pause with empty body toggles back to false.
+	tReq, _ := http.NewRequest(http.MethodPost, baseURL+"/api/pause", nil)
+	tReq.Header.Set("X-Session-Token", ui.Token())
+	tResp, err := http.DefaultClient.Do(tReq)
+	if err != nil {
+		t.Fatalf("POST /api/pause toggle: %v", err)
+	}
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on toggle /api/pause, got %d", tResp.StatusCode)
+	}
+
+	ev, data = readSSEEvent(t, br)
+	if ev != "state" {
+		t.Fatalf("expected state event after toggle, got %q", ev)
+	}
+	if err := json.Unmarshal([]byte(data), &sseCfg); err != nil || sseCfg.Paused {
+		t.Fatalf("expected paused=false after toggle, got err=%v cfg=%+v", err, sseCfg)
+	}
+
+	// PublishAudit pushes live audit event over SSE.
+	ui.PublishAudit(policy.AuditEntry{
+		Timestamp: time.Now().UTC(),
+		Tool:      "exec",
+		Action:    "uname -a",
+		Allowed:   true,
+	})
+	ev, data = readSSEEvent(t, br)
+	if ev != "audit" {
+		t.Fatalf("expected audit event, got %q", ev)
+	}
+	var entry policy.AuditEntry
+	if err := json.Unmarshal([]byte(data), &entry); err != nil || entry.Tool != "exec" || entry.Action != "uname -a" || !entry.Allowed {
+		t.Fatalf("unexpected SSE audit entry: err=%v entry=%+v", err, entry)
+	}
+
+	// Verify HTML includes EventSource, /api/events, and Pause toggle button.
+	idxResp, err := http.Get(ui.URL())
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	var htmlBuf bytes.Buffer
+	_, _ = htmlBuf.ReadFrom(idxResp.Body)
+	_ = idxResp.Body.Close()
+	html := htmlBuf.String()
+	for _, needle := range []string{"EventSource", "/api/events", "btn_pause", "/api/pause", "latency_badge"} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("expected WebUI HTML to contain %q", needle)
+		}
+	}
+}
+
+func TestControlSocketPauseResumeStatusAndAuditSSE(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	sockPath := filepath.Join(dir, "tether.sock")
+
+	mgr, err := policy.LoadOrCreate(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreate: %v", err)
+	}
+
+	ui, err := NewWebUI(mgr, nil)
+	if err != nil {
+		t.Fatalf("NewWebUI: %v", err)
+	}
+	if err := ui.Start(); err != nil {
+		t.Fatalf("ui.Start: %v", err)
+	}
+	defer ui.Close()
+
+	srv, err := StartControlServer(sockPath, mgr, nil, ui.PublishState)
+	if err != nil {
+		t.Fatalf("StartControlServer: %v", err)
+	}
+	defer srv.Close()
+	srv.SetOnAuditEntry(ui.PublishAudit)
+
+	baseURL, _, _ := strings.Cut(ui.URL(), "/?")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/events?token="+ui.Token(), nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect SSE: %v", err)
+	}
+	defer sseResp.Body.Close()
+	br := bufio.NewReader(sseResp.Body)
+	if ev, _ := readSSEEvent(t, br); ev != "state" {
+		t.Fatalf("expected initial state event, got %q", ev)
+	}
+
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatalf("dial unix socket: %v", err)
+	}
+	defer conn.Close()
+	rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+	call := func(req ControlRequest) ControlResponse {
+		b, _ := json.Marshal(req)
+		_, _ = rw.Write(append(b, '\n'))
+		_ = rw.Flush()
+		line, err := rw.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		var resp ControlResponse
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		return resp
+	}
+
+	// 1. status initially unpaused.
+	rStatus := call(ControlRequest{Op: "status"})
+	if !rStatus.OK || rStatus.Config == nil || rStatus.Config.Paused {
+		t.Fatalf("expected unpaused status, got %+v", rStatus)
+	}
+
+	// 2. pause sets Paused=true and pushes state SSE event.
+	rPause := call(ControlRequest{Op: "pause"})
+	if !rPause.OK || rPause.Config == nil || !rPause.Config.Paused {
+		t.Fatalf("expected paused=true after pause op, got %+v", rPause)
+	}
+	ev, data := readSSEEvent(t, br)
+	if ev != "state" {
+		t.Fatalf("expected state event after socket pause, got %q", ev)
+	}
+	var cfg policy.Config
+	if err := json.Unmarshal([]byte(data), &cfg); err != nil || !cfg.Paused {
+		t.Fatalf("expected paused=true on SSE, got err=%v cfg=%+v", err, cfg)
+	}
+
+	// 3. status reflects paused=true.
+	rStatus = call(ControlRequest{Op: "status"})
+	if !rStatus.OK || rStatus.Config == nil || !rStatus.Config.Paused {
+		t.Fatalf("expected paused status, got %+v", rStatus)
+	}
+
+	// 4. resume sets Paused=false and pushes state SSE event.
+	rResume := call(ControlRequest{Op: "resume"})
+	if !rResume.OK || rResume.Config == nil || rResume.Config.Paused {
+		t.Fatalf("expected paused=false after resume op, got %+v", rResume)
+	}
+	ev, data = readSSEEvent(t, br)
+	if ev != "state" {
+		t.Fatalf("expected state event after socket resume, got %q", ev)
+	}
+	if err := json.Unmarshal([]byte(data), &cfg); err != nil || cfg.Paused {
+		t.Fatalf("expected paused=false on SSE, got err=%v cfg=%+v", err, cfg)
+	}
+
+	// 5. record_audit over socket pushes audit SSE event.
+	rAudit := call(ControlRequest{
+		Op:      "record_audit",
+		Tool:    "cdp",
+		Action:  "navigate https://example.com",
+		Allowed: true,
+	})
+	if !rAudit.OK {
+		t.Fatalf("record_audit failed: %+v", rAudit)
+	}
+	ev, data = readSSEEvent(t, br)
+	if ev != "audit" {
+		t.Fatalf("expected audit event after record_audit, got %q", ev)
+	}
+	var entry policy.AuditEntry
+	if err := json.Unmarshal([]byte(data), &entry); err != nil || entry.Tool != "cdp" || !entry.Allowed {
+		t.Fatalf("unexpected SSE audit entry: err=%v entry=%+v", err, entry)
+	}
+}

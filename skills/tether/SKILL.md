@@ -27,10 +27,10 @@ Zero-dependency Go binary (`/home/bo/Coding/tether/bin/tether`) for autonomous L
 | Shell | `exec` (`command`, `args`, `shell`, `dir`, `timeout_ms`, `full_output`) | `tether run [--shell] [--cwd dir] [--full-output] <cmd...>` |
 | Hyprland | `hypr_workspaces`, `hypr_clients`, `hypr_activewindow`, `hypr_monitors`, `hypr_dispatch` (`verbose`) | `tether hypr [--verbose] <workspaces\|clients\|activewindow\|monitors\|dispatch ...>` |
 | Screen | `screen_capture` (`active_window`, `region`, `format`, `quality`, `scale`, `output_path`, `wait_change`, `change_timeout_ms`) | `tether screen [--active-window] [--region "x,y wxh"] [--scale 0.5] [--output out.jpg] [--wait-change]` |
-| A11y Tree | `a11y_tree` (`app`, `role`, `text`, `max_depth`, `max_items`) | `tether a11y [--app substr] [--role substr] [--text substr] [--max-depth 12] [--max-items 80]` |
-| Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_click_at`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--active-window] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
+| A11y Tree | `a11y_tree` (`app`, `role`, `text`, `max_depth`, `max_items`), `a11y_act` (`ref`, `action`) | `tether a11y [--app substr] [--role substr] [--text substr] [--max-depth 12] [--max-items 80]` |
+| Input | `input_type`, `input_key`, `input_move`, `input_click`, `input_double_click`, `input_click_at`, `input_drag`, `input_scroll`, `input_sequence` | `tether input [--dry-run] [--active-window] [--expect-window substr] <type\|key\|move\|move-abs\|click\|click-at\|scroll\|sequence>` |
 | Clipboard | `clipboard_get`, `clipboard_set` | `wl-paste` / `wl-copy` |
-| Chrome CDP | `cdp_targets`, `cdp_navigate`, `cdp_eval`, `cdp_dom_summary`, `cdp_click`, `cdp_screenshot` | `tether cdp [--port 9222] <targets\|navigate\|eval\|dom-summary\|screenshot>` |
+| Chrome CDP | `cdp_targets`, `cdp_navigate` (`wait_until`), `cdp_eval`, `cdp_dom_summary`, `cdp_click`, `cdp_type`, `cdp_press_key`, `cdp_scroll`, `cdp_wait`, `cdp_screenshot` | `tether cdp [--port 9222] <targets\|navigate\|eval\|dom-summary\|screenshot>` |
 | Tray Daemon | — | `tether tray` (D-Bus SNI + local settings WebUI + `$XDG_RUNTIME_DIR/tether.sock`) |
 
 Notes:

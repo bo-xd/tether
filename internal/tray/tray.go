@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"tether/internal/hypr"
+	"tether/internal/overlay"
 	"tether/internal/policy"
 	"tether/internal/uinput"
 )
@@ -78,6 +79,9 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 		w := webUI
 		mu.RUnlock()
 
+		if w != nil {
+			w.PublishState()
+		}
 		if t == nil {
 			return
 		}
@@ -180,6 +184,7 @@ func RunWithOptions(ctx context.Context, opts Options) error {
 	if err != nil {
 		return err
 	}
+	ctrl.SetOnAuditEntry(webUI.PublishAudit)
 	defer ctrl.Close()
 
 	// Periodically refresh config mtime (and SIGHUP reloads) and "Last: <tool> (<age>)" readout.
@@ -213,6 +218,8 @@ type InputRequest struct {
 	DY           int32                 `json:"dy,omitempty"`
 	X            int32                 `json:"x,omitempty"`
 	Y            int32                 `json:"y,omitempty"`
+	X2           int32                 `json:"x2,omitempty"`
+	Y2           int32                 `json:"y2,omitempty"`
 	ScreenW      int32                 `json:"screen_w,omitempty"`
 	ScreenH      int32                 `json:"screen_h,omitempty"`
 	Button       string                `json:"button,omitempty"`
@@ -221,12 +228,13 @@ type InputRequest struct {
 	ActiveWindow bool                  `json:"active_window,omitempty"`
 	ExpectWindow string                `json:"expect_window,omitempty"`
 	Speed        float64               `json:"speed,omitempty"`
+	Fast         bool                  `json:"fast,omitempty"`
 	DryRun       bool                  `json:"dry_run,omitempty"`
 }
 
 // ControlRequest is a single newline-delimited JSON RPC request on tether.sock.
 type ControlRequest struct {
-	Op      string        `json:"op"` // "get_state", "record_audit", "reload", "input"
+	Op      string        `json:"op"` // "get_state", "status", "pause", "resume", "record_audit", "reload", "input"
 	Tool    string        `json:"tool,omitempty"`
 	Action  string        `json:"action,omitempty"`
 	Allowed bool          `json:"allowed,omitempty"`
@@ -245,15 +253,19 @@ type ControlResponse struct {
 type ControlServer struct {
 	path     string
 	ln       net.Listener
-	mgr      *policy.Manager
-	onAudit  func(tool string, ts time.Time)
-	onReload func()
+	mgr          *policy.Manager
+	onAudit      func(tool string, ts time.Time)
+	onReload     func()
+	auditCbMu    sync.RWMutex
+	onAuditEntry func(policy.AuditEntry)
 
-	kbdMu  sync.Mutex
-	ptrMu  sync.Mutex
-	closed atomic.Bool
-	kbdDev *uinput.Device
-	ptrDev *uinput.Device
+	kbdMu     sync.Mutex
+	ptrMu     sync.Mutex
+	closed    atomic.Bool
+	kbdDev    *uinput.Device
+	ptrDev    *uinput.Device
+	cursorOv  *overlay.Cursor
+	cursorTry bool
 
 	closeOnce sync.Once
 	connMu    sync.Mutex
@@ -341,6 +353,10 @@ func (cs *ControlServer) Close() error {
 	if cs.ptrDev != nil {
 		_ = cs.ptrDev.Close()
 		cs.ptrDev = nil
+	}
+	if cs.cursorOv != nil {
+		_ = cs.cursorOv.Close()
+		cs.cursorOv = nil
 	}
 	cs.ptrMu.Unlock()
 	cs.kbdMu.Unlock()
@@ -437,17 +453,51 @@ func (cs *ControlServer) safeDispatch(req ControlRequest) (resp ControlResponse)
 	return cs.dispatch(req)
 }
 
+// SetOnAuditEntry registers a callback invoked with the full AuditEntry whenever
+// an audit event is recorded via the control server.
+func (cs *ControlServer) SetOnAuditEntry(fn func(policy.AuditEntry)) {
+	cs.auditCbMu.Lock()
+	cs.onAuditEntry = fn
+	cs.auditCbMu.Unlock()
+}
+
+func (cs *ControlServer) emitAuditEntry(entry policy.AuditEntry) {
+	cs.auditCbMu.RLock()
+	fn := cs.onAuditEntry
+	cs.auditCbMu.RUnlock()
+	if fn != nil {
+		fn(entry)
+	}
+}
+
 func (cs *ControlServer) dispatch(req ControlRequest) ControlResponse {
 	switch req.Op {
-	case "get_state":
+	case "get_state", "status":
+		if cs.mgr == nil {
+			return ControlResponse{OK: false, Error: "policy manager unavailable"}
+		}
 		cfg := cs.mgr.Config()
 		return ControlResponse{OK: true, Config: &cfg}
 
+	case "pause":
+		return cs.setPaused(true)
+
+	case "resume":
+		return cs.setPaused(false)
+
 	case "record_audit":
 		cs.mgr.RecordAudit(req.Tool, req.Action, req.Allowed, req.Reason)
+		now := time.Now()
 		if cs.onAudit != nil {
-			cs.onAudit(req.Tool, time.Now())
+			cs.onAudit(req.Tool, now)
 		}
+		cs.emitAuditEntry(policy.AuditEntry{
+			Timestamp: now.UTC(),
+			Tool:      req.Tool,
+			Action:    req.Action,
+			Allowed:   req.Allowed,
+			Reason:    req.Reason,
+		})
 		return ControlResponse{OK: true}
 
 	case "reload":
@@ -468,13 +518,37 @@ func (cs *ControlServer) dispatch(req ControlRequest) ControlResponse {
 	}
 }
 
+func (cs *ControlServer) setPaused(paused bool) ControlResponse {
+	if cs.mgr == nil {
+		return ControlResponse{OK: false, Error: "policy manager unavailable"}
+	}
+	if err := cs.mgr.Update(func(c *policy.Config) {
+		c.Paused = paused
+	}); err != nil {
+		return ControlResponse{OK: false, Error: err.Error()}
+	}
+	if cs.onReload != nil {
+		cs.onReload()
+	}
+	cfg := cs.mgr.Config()
+	return ControlResponse{OK: true, Config: &cfg}
+}
+
 func (cs *ControlServer) recordInputAudit(action string, allowed bool, reason string) {
 	if cs.mgr != nil {
 		cs.mgr.RecordAudit("uinput", action, allowed, reason)
 	}
+	now := time.Now()
 	if cs.onAudit != nil {
-		cs.onAudit("uinput", time.Now())
+		cs.onAudit("uinput", now)
 	}
+	cs.emitAuditEntry(policy.AuditEntry{
+		Timestamp: now.UTC(),
+		Tool:      "uinput",
+		Action:    action,
+		Allowed:   allowed,
+		Reason:    reason,
+	})
 }
 
 func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
@@ -585,15 +659,25 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 	}
 
 	if !req.DryRun && lane != "kbd" {
+		if !cs.cursorTry {
+			cs.cursorTry = true
+			if ov, oerr := overlay.Connect(); oerr == nil {
+				cs.cursorOv = ov
+			}
+		}
+		var minX, minY, monX, monY int32
 		if hc, err := hypr.NewClient(); err == nil {
+			if gx, gy, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+				minX, minY = gx, gy
+			}
+			monX, monY = FocusedMonitorOrigin(ctx, hc)
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
-				if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
-					cx -= minX
-					cy -= minY
-				}
+				cx -= minX
+				cy -= minY
 				dev.SetCursorPos(cx, cy)
 			}
 		}
+		AttachCursorOverlay(dev, cs.cursorOv, minX, minY, monX, monY)
 	}
 
 	if err := ResolveInputOffsets(ctx, req); err != nil {
@@ -689,11 +773,15 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 			return err
 		}
 	}
-	reqUsesDesktop := (req.Kind == "move-abs" || req.Kind == "click-at") && (req.ActiveWindow || req.ScreenW <= 0 || req.ScreenH <= 0)
-	if req.Kind == "move-abs" || req.Kind == "click-at" {
+	reqUsesDesktop := (req.Kind == "move-abs" || req.Kind == "click-at" || req.Kind == "drag") && (req.ActiveWindow || req.ScreenW <= 0 || req.ScreenH <= 0)
+	if req.Kind == "move-abs" || req.Kind == "click-at" || req.Kind == "drag" {
 		if req.ActiveWindow {
 			req.X += ox
 			req.Y += oy
+			if req.Kind == "drag" {
+				req.X2 += ox
+				req.Y2 += oy
+			}
 			req.ScreenW = bw
 			req.ScreenH = bh
 		} else {
@@ -707,6 +795,10 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		if reqUsesDesktop {
 			req.X -= minX
 			req.Y -= minY
+			if req.Kind == "drag" {
+				req.X2 -= minX
+				req.Y2 -= minY
+			}
 		}
 	}
 	for i := range req.Steps {
@@ -737,13 +829,58 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 	return nil
 }
 
+// FocusedMonitorOrigin returns the (x, y) origin of the focused Hyprland monitor.
+func FocusedMonitorOrigin(ctx context.Context, hc *hypr.Client) (int32, int32) {
+	if hc == nil {
+		return 0, 0
+	}
+	raw, err := hc.Monitors(ctx)
+	if err != nil {
+		return 0, 0
+	}
+	var mons []struct {
+		X       int32 `json:"x"`
+		Y       int32 `json:"y"`
+		Focused bool  `json:"focused"`
+	}
+	if json.Unmarshal(raw, &mons) != nil {
+		return 0, 0
+	}
+	for _, m := range mons {
+		if m.Focused {
+			return m.X, m.Y
+		}
+	}
+	return 0, 0
+}
+
+// AttachCursorOverlay wires an overlay.Cursor to dev's OnMove/OnClick hooks.
+func AttachCursorOverlay(dev *uinput.Device, cur *overlay.Cursor, minX, minY, monX, monY int32) {
+	if dev == nil || cur == nil {
+		return
+	}
+	dev.OnMove = func(x, y int32) {
+		cur.Move(x+minX-monX, y+minY-monY)
+	}
+	dev.OnClick = func(x, y int32) {
+		cur.PulseClick(x+minX-monX, y+minY-monY)
+	}
+}
+
 // ExecuteInput runs an InputRequest against an open uinput.Device.
 func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 	prevSpeed := dev.Speed
+	prevFast := dev.Fast
 	if req.Speed > 0 {
 		dev.Speed = req.Speed
 	}
-	defer func() { dev.Speed = prevSpeed }()
+	if req.Fast {
+		dev.Fast = true
+	}
+	defer func() {
+		dev.Speed = prevSpeed
+		dev.Fast = prevFast
+	}()
 
 	switch req.Kind {
 	case "type":
@@ -763,12 +900,24 @@ func ExecuteInput(dev *uinput.Device, req InputRequest) error {
 			btn = "left"
 		}
 		return dev.Click(btn)
+	case "double-click":
+		btn := req.Button
+		if btn == "" {
+			btn = "left"
+		}
+		return dev.DoubleClick(btn)
 	case "click-at":
 		btn := req.Button
 		if btn == "" {
 			btn = "left"
 		}
 		return dev.ClickAt(req.X, req.Y, req.ScreenW, req.ScreenH, btn)
+	case "drag":
+		btn := req.Button
+		if btn == "" {
+			btn = "left"
+		}
+		return dev.Drag(req.X, req.Y, req.X2, req.Y2, req.ScreenW, req.ScreenH, btn)
 	case "scroll":
 		return dev.Scroll(req.Delta)
 	case "sequence":

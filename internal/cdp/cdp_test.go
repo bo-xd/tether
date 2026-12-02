@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -762,5 +764,297 @@ func TestCDPErrorDataFormatNormalizationAndPreCancelledCall(t *testing.T) {
 	}
 	if len(mousePayloads) != 2 || strings.Contains(mousePayloads[0], "clickCount") || !strings.Contains(mousePayloads[1], `"buttons":2`) {
 		t.Fatalf("unexpected mouse payloads: %v", mousePayloads)
+	}
+}
+
+func startMockWSServer(t *testing.T, handler func(req rpcRequest, writeEvent func(method string, params any)) (any, *rpcError)) (string, *atomic.Int32) {
+	t.Helper()
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", 500)
+			return
+		}
+		accept := computeAccept(r.Header.Get("Sec-WebSocket-Key"))
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		dials.Add(1)
+		defer conn.Close()
+		_, _ = fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
+		_ = rw.Flush()
+
+		var wmu sync.Mutex
+		writeJSON := func(v any) {
+			b, _ := json.Marshal(v)
+			wmu.Lock()
+			_ = writeServerTextFrame(rw, b)
+			_ = rw.Flush()
+			wmu.Unlock()
+		}
+		writeEvent := func(method string, params any) {
+			writeJSON(map[string]any{"method": method, "params": params})
+		}
+
+		for {
+			data, opcode, err := readClientFrame(rw.Reader)
+			if err != nil || opcode == 0x8 {
+				return
+			}
+			var req rpcRequest
+			if err := json.Unmarshal(data, &req); err != nil {
+				return
+			}
+			res, rpcErr := handler(req, writeEvent)
+			resp := map[string]any{"id": req.ID}
+			if rpcErr != nil {
+				resp["error"] = rpcErr
+			} else if res != nil {
+				resp["result"] = res
+			} else {
+				resp["result"] = map[string]any{}
+			}
+			writeJSON(resp)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws://" + strings.TrimPrefix(srv.URL, "http://"), &dials
+}
+
+func TestPool(t *testing.T) {
+	wsBase, dials := startMockWSServer(t, func(req rpcRequest, _ func(string, any)) (any, *rpcError) {
+		return map[string]any{"ok": true}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	pool := NewPool()
+	defer pool.CloseAll()
+
+	c1, err := pool.GetOrConnect(ctx, wsBase+"/p1")
+	if err != nil {
+		t.Fatalf("GetOrConnect 1: %v", err)
+	}
+	c2, err := pool.GetOrConnect(ctx, wsBase+"/p1")
+	if err != nil {
+		t.Fatalf("GetOrConnect 2: %v", err)
+	}
+	if c1 != c2 {
+		t.Fatal("expected pooled connection reuse")
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 dial, got %d", got)
+	}
+
+	// Closing externally forces reconnect on next GetOrConnect.
+	_ = c1.Close()
+	c3, err := pool.GetOrConnect(ctx, wsBase+"/p1")
+	if err != nil {
+		t.Fatalf("GetOrConnect after Close: %v", err)
+	}
+	if c3 == c1 {
+		t.Fatal("expected new connection after Close")
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("expected 2 dials, got %d", got)
+	}
+
+	// Invalidate closes and removes cached connection.
+	pool.Invalidate(wsBase + "/p1")
+	if !c3.IsClosed() {
+		t.Fatal("expected invalidated connection to be closed")
+	}
+	c4, err := pool.GetOrConnect(ctx, wsBase+"/p1")
+	if err != nil {
+		t.Fatalf("GetOrConnect after Invalidate: %v", err)
+	}
+	if c4 == c3 {
+		t.Fatal("expected new connection after Invalidate")
+	}
+
+	// Second target + CloseAll.
+	c5, err := pool.GetOrConnect(ctx, wsBase+"/p2")
+	if err != nil {
+		t.Fatalf("GetOrConnect p2: %v", err)
+	}
+	if err := pool.CloseAll(); err != nil {
+		t.Fatalf("CloseAll: %v", err)
+	}
+	if !c4.IsClosed() || !c5.IsClosed() {
+		t.Fatal("expected all pooled connections closed after CloseAll")
+	}
+}
+
+func TestNavigateWaitAndWaits(t *testing.T) {
+	var pageEnabled atomic.Bool
+	var evalCount atomic.Int32
+	wsURL, _ := startMockWSServer(t, func(req rpcRequest, writeEvent func(string, any)) (any, *rpcError) {
+		switch req.Method {
+		case "Page.enable":
+			pageEnabled.Store(true)
+			return map[string]any{}, nil
+		case "Page.navigate":
+			pBytes, _ := json.Marshal(req.Params)
+			if strings.Contains(string(pBytes), "dom") {
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					writeEvent("Page.domContentLoadedEventFired", map[string]any{"timestamp": 1.0})
+				}()
+			} else if strings.Contains(string(pBytes), "load") {
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					writeEvent("Page.loadEventFired", map[string]any{"timestamp": 2.0})
+				}()
+			}
+			return map[string]any{"frameId": "F1"}, nil
+		case "Runtime.evaluate":
+			n := evalCount.Add(1)
+			pBytes, _ := json.Marshal(req.Params)
+			if strings.Contains(string(pBytes), "never") {
+				return map[string]any{"result": map[string]any{"value": false}}, nil
+			}
+			// True on 3rd poll.
+			return map[string]any{"result": map[string]any{"value": n >= 3}}, nil
+		default:
+			return map[string]any{}, nil
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := Connect(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close()
+
+	// "none" should not require Page.enable or events.
+	if _, err := conn.NavigateWait(ctx, "https://example.com/none", "none"); err != nil {
+		t.Fatalf("NavigateWait none: %v", err)
+	}
+	if pageEnabled.Load() {
+		t.Fatal("Page.enable should not be called for waitUntil=none")
+	}
+
+	// "load" waits for Page.loadEventFired.
+	if _, err := conn.NavigateWait(ctx, "https://example.com/load", "load"); err != nil {
+		t.Fatalf("NavigateWait load: %v", err)
+	}
+	if !pageEnabled.Load() {
+		t.Fatal("expected Page.enable to be called for waitUntil=load")
+	}
+
+	// "domcontentloaded" waits for Page.domContentLoadedEventFired.
+	if _, err := conn.NavigateWait(ctx, "https://example.com/dom", "domcontentloaded"); err != nil {
+		t.Fatalf("NavigateWait domcontentloaded: %v", err)
+	}
+
+	// Invalid waitUntil.
+	if _, err := conn.NavigateWait(ctx, "https://example.com", "networkidle"); err == nil {
+		t.Fatal("expected error for unsupported waitUntil")
+	}
+
+	// WaitForSelector succeeds after polling.
+	evalCount.Store(0)
+	if err := conn.WaitForSelector(ctx, "#ready", time.Second); err != nil {
+		t.Fatalf("WaitForSelector: %v", err)
+	}
+	if evalCount.Load() < 3 {
+		t.Fatalf("expected at least 3 polls, got %d", evalCount.Load())
+	}
+
+	// WaitForFunction times out when always false.
+	if err := conn.WaitForFunction(ctx, "window.never === true", 120*time.Millisecond); err == nil {
+		t.Fatal("expected timeout error from WaitForFunction")
+	}
+}
+
+func TestNativeInputAndScroll(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	var payloads []string
+
+	wsURL, _ := startMockWSServer(t, func(req rpcRequest, _ func(string, any)) (any, *rpcError) {
+		pBytes, _ := json.Marshal(req.Params)
+		mu.Lock()
+		calls = append(calls, req.Method)
+		payloads = append(payloads, string(pBytes))
+		mu.Unlock()
+
+		if req.Method == "Runtime.evaluate" {
+			if strings.Contains(string(pBytes), "#missing") {
+				return map[string]any{"result": map[string]any{"value": map[string]any{"error": "element not found"}}}, nil
+			}
+			return map[string]any{"result": map[string]any{"value": map[string]any{"ok": true}}}, nil
+		}
+		return map[string]any{}, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := Connect(ctx, wsURL)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.TypeText(ctx, "hello world"); err != nil {
+		t.Fatalf("TypeText: %v", err)
+	}
+	if err := conn.FillSelector(ctx, "#email", "a@b.com"); err != nil {
+		t.Fatalf("FillSelector: %v", err)
+	}
+	if err := conn.FillSelector(ctx, "#missing", "x"); err == nil || !strings.Contains(err.Error(), "element not found") {
+		t.Fatalf("expected element not found error, got %v", err)
+	}
+	if err := conn.PressKey(ctx, "Enter"); err != nil {
+		t.Fatalf("PressKey Enter: %v", err)
+	}
+	if err := conn.PressKey(ctx, "a"); err != nil {
+		t.Fatalf("PressKey a: %v", err)
+	}
+	if err := conn.Scroll(ctx, 10, 250); err != nil {
+		t.Fatalf("Scroll: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(calls, ",")
+	if !strings.Contains(joined, "Input.insertText") {
+		t.Fatalf("expected Input.insertText, got %v", calls)
+	}
+	if !strings.Contains(joined, "Input.dispatchKeyEvent,Input.dispatchKeyEvent") {
+		t.Fatalf("expected keyDown+keyUp Input.dispatchKeyEvent, got %v", calls)
+	}
+	if !strings.Contains(payloads[len(payloads)-1], `"type":"mouseWheel"`) || !strings.Contains(payloads[len(payloads)-1], `"deltaY":250`) {
+		t.Fatalf("unexpected Scroll payload: %s", payloads[len(payloads)-1])
+	}
+}
+
+func TestResolveTargetErrorContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"id":"sw1","title":"SW","type":"service_worker","url":"https://example.com/sw.js"},
+			{"id":"p1","title":"Docs","type":"page","url":"https://example.com/docs"},
+			{"id":"p2","title":"Home","type":"page","url":"https://example.com/"}
+		]`))
+	}))
+	defer srv.Close()
+
+	_, err := ResolveTarget(context.Background(), srv.URL, "does-not-exist")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"p1", "Docs", "https://example.com/docs", "p2", "Home"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in error message %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "sw1") {
+		t.Fatalf("did not expect non-page target sw1 in error message %q", msg)
 	}
 }
