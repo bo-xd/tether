@@ -720,24 +720,28 @@ func (e *evalExceptionDetails) message() string {
 	return e.Text
 }
 
+const pageCursorSnippet = `const __tetherMove = (cx, cy, pulse) => {
+  try {
+    const id = '__tether_cdp_cursor';
+    let cur = document.getElementById(id);
+    if (!cur) {
+      cur = document.createElement('div');
+      cur.id = id;
+      cur.style.cssText = 'position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;z-index:2147483647;transition:transform 160ms cubic-bezier(.22,1,.36,1),opacity 200ms ease;opacity:1;';
+      cur.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M3 2l7 18 3-7 7-3z" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5"/></svg>';
+      (document.body || document.documentElement).appendChild(cur);
+    }
+    cur.style.opacity = '1';
+    cur.style.transform = 'translate3d(' + (cx - 3) + 'px,' + (cy - 2) + 'px,0) scale(' + (pulse ? 0.85 : 1) + ')';
+    clearTimeout(window.__tether_cdp_timer);
+    window.__tether_cdp_timer = setTimeout(() => { if (cur) cur.style.opacity = '0'; }, 1800);
+  } catch (_) {}
+};`
+
 // ShowPageCursor renders a non-intrusive virtual cyan cursor inside the page DOM
 // at CSS viewport coordinates (x, y) without moving the user's OS cursor.
 func (c *Conn) ShowPageCursor(ctx context.Context, x, y float64, pulse bool) error {
-	expr := fmt.Sprintf(`(() => {
-  const id = '__tether_cdp_cursor';
-  let el = document.getElementById(id);
-  if (!el) {
-    el = document.createElement('div');
-    el.id = id;
-    el.style.cssText = 'position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;z-index:2147483647;transition:transform 160ms cubic-bezier(.22,1,.36,1),opacity 200ms ease;opacity:1;';
-    el.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24"><path d="M3 2l7 18 3-7 7-3z" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5"/></svg>';
-    (document.body || document.documentElement).appendChild(el);
-  }
-  el.style.opacity = '1';
-  el.style.transform = 'translate3d(' + (%f - 3) + 'px,' + (%f - 2) + 'px,0) scale(' + (%v ? 0.85 : 1) + ')';
-  clearTimeout(window.__tether_cdp_timer);
-  window.__tether_cdp_timer = setTimeout(() => { if (el) el.style.opacity = '0'; }, 1800);
-})()`, x, y, pulse)
+	expr := fmt.Sprintf(`(() => { %s __tetherMove(%f, %f, %v); })()`, pageCursorSnippet, x, y, pulse)
 	_, err := c.Evaluate(ctx, expr)
 	return err
 }
@@ -763,13 +767,16 @@ func (c *Conn) ClickSelector(ctx context.Context, selector string) error {
 		return err
 	}
 	expr := fmt.Sprintf(`(() => {
+  %s
   const el = document.querySelector(%s);
   if (!el) return {error: "element not found"};
   el.scrollIntoView({block: "center", inline: "center"});
   const r = el.getBoundingClientRect();
   if (r.width <= 0 || r.height <= 0) return {error: "element has zero size"};
-  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
-})()`, string(selJSON))
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  __tetherMove(cx, cy, true);
+  return {x: cx, y: cy};
+})()`, pageCursorSnippet, string(selJSON))
 
 	raw, err := c.Evaluate(ctx, expr)
 	if err != nil {
@@ -851,9 +858,12 @@ func (c *Conn) FillSelector(ctx context.Context, selector, text string) error {
 		return err
 	}
 	expr := fmt.Sprintf(`(() => {
+  %s
   const el = document.querySelector(%s);
   if (!el) return {error: "element not found"};
   el.scrollIntoView({block: "center", inline: "center"});
+  const r = el.getBoundingClientRect();
+  if (r.width > 0 && r.height > 0) __tetherMove(r.left + r.width / 2, r.top + r.height / 2, false);
   if (typeof el.focus === 'function') el.focus();
   const val = %s;
   if ('value' in el) {
@@ -872,7 +882,7 @@ func (c *Conn) FillSelector(ctx context.Context, selector, text string) error {
   el.dispatchEvent(new Event('input', {bubbles: true}));
   el.dispatchEvent(new Event('change', {bubbles: true}));
   return {ok: true};
-})()`, string(selJSON), string(textJSON))
+})()`, pageCursorSnippet, string(selJSON), string(textJSON))
 
 	raw, err := c.Evaluate(ctx, expr)
 	if err != nil {

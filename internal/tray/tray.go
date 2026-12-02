@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"tether/internal/hypr"
-	"tether/internal/overlay"
 	"tether/internal/policy"
 	"tether/internal/uinput"
 )
@@ -259,13 +258,11 @@ type ControlServer struct {
 	auditCbMu    sync.RWMutex
 	onAuditEntry func(policy.AuditEntry)
 
-	kbdMu     sync.Mutex
-	ptrMu     sync.Mutex
-	closed    atomic.Bool
-	kbdDev    *uinput.Device
-	ptrDev    *uinput.Device
-	cursorOv  *overlay.Cursor
-	cursorTry bool
+	kbdMu  sync.Mutex
+	ptrMu  sync.Mutex
+	closed atomic.Bool
+	kbdDev *uinput.Device
+	ptrDev *uinput.Device
 
 	closeOnce sync.Once
 	connMu    sync.Mutex
@@ -353,10 +350,6 @@ func (cs *ControlServer) Close() error {
 	if cs.ptrDev != nil {
 		_ = cs.ptrDev.Close()
 		cs.ptrDev = nil
-	}
-	if cs.cursorOv != nil {
-		_ = cs.cursorOv.Close()
-		cs.cursorOv = nil
 	}
 	cs.ptrMu.Unlock()
 	cs.kbdMu.Unlock()
@@ -659,25 +652,15 @@ func (cs *ControlServer) handleInput(req *InputRequest) ControlResponse {
 	}
 
 	if !req.DryRun && lane != "kbd" {
-		if !cs.cursorTry {
-			cs.cursorTry = true
-			if ov, oerr := overlay.Connect(); oerr == nil {
-				cs.cursorOv = ov
-			}
-		}
-		var minX, minY, monX, monY int32
 		if hc, err := hypr.NewClient(); err == nil {
-			if gx, gy, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
-				minX, minY = gx, gy
-			}
-			monX, monY = FocusedMonitorOrigin(ctx, hc)
 			if cx, cy, err := hc.CursorPos(ctx); err == nil {
-				cx -= minX
-				cy -= minY
+				if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+					cx -= minX
+					cy -= minY
+				}
 				dev.SetCursorPos(cx, cy)
 			}
 		}
-		AttachCursorOverlay(dev, cs.cursorOv, minX, minY, monX, monY)
 	}
 
 	if err := ResolveInputOffsets(ctx, req); err != nil {
@@ -827,44 +810,6 @@ func ResolveInputOffsets(ctx context.Context, req *InputRequest) error {
 		}
 	}
 	return nil
-}
-
-// FocusedMonitorOrigin returns the (x, y) origin of the focused Hyprland monitor.
-func FocusedMonitorOrigin(ctx context.Context, hc *hypr.Client) (int32, int32) {
-	if hc == nil {
-		return 0, 0
-	}
-	raw, err := hc.Monitors(ctx)
-	if err != nil {
-		return 0, 0
-	}
-	var mons []struct {
-		X       int32 `json:"x"`
-		Y       int32 `json:"y"`
-		Focused bool  `json:"focused"`
-	}
-	if json.Unmarshal(raw, &mons) != nil {
-		return 0, 0
-	}
-	for _, m := range mons {
-		if m.Focused {
-			return m.X, m.Y
-		}
-	}
-	return 0, 0
-}
-
-// AttachCursorOverlay wires an overlay.Cursor to dev's OnMove/OnClick hooks.
-func AttachCursorOverlay(dev *uinput.Device, cur *overlay.Cursor, minX, minY, monX, monY int32) {
-	if dev == nil || cur == nil {
-		return
-	}
-	dev.OnMove = func(x, y int32) {
-		cur.Move(x+minX-monX, y+minY-monY)
-	}
-	dev.OnClick = func(x, y int32) {
-		cur.PulseClick(x+minX-monX, y+minY-monY)
-	}
 }
 
 // ExecuteInput runs an InputRequest against an open uinput.Device.

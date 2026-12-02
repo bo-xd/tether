@@ -19,7 +19,6 @@ import (
 	"tether/internal/a11y"
 	"tether/internal/cdp"
 	"tether/internal/hypr"
-	"tether/internal/overlay"
 	"tether/internal/policy"
 	"tether/internal/runner"
 	"tether/internal/screen"
@@ -87,9 +86,6 @@ type Server struct {
 
 	lastScreenMu sync.Mutex
 	lastScreen   *screen.Result
-
-	cursorOv  *overlay.Cursor
-	cursorTry bool
 }
 
 func (s *Server) closeUinput() {
@@ -109,10 +105,6 @@ func (s *Server) closeUinput() {
 
 func (s *Server) closeAll() {
 	s.closeUinput()
-	if s.cursorOv != nil {
-		_ = s.cursorOv.Close()
-		s.cursorOv = nil
-	}
 	if s.cdpPool != nil {
 		_ = s.cdpPool.CloseAll()
 	}
@@ -668,21 +660,13 @@ func (s *Server) callInputTool(ctx context.Context, name string, rawArgs json.Ra
 				}
 			}
 			if lane != "kbd" {
-				if !s.cursorTry {
-					s.cursorTry = true
-					if ov, oerr := overlay.Connect(); oerr == nil {
-						s.cursorOv = ov
-					}
-				}
-				var minX, minY int32
-				if gx, gy, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
-					minX, minY = gx, gy
-				}
-				monX, monY := tray.FocusedMonitorOrigin(ctx, hc)
 				if cx, cy, err := hc.CursorPos(ctx); err == nil {
-					dev.SetCursorPos(cx-minX, cy-minY)
+					if minX, minY, _, _, gerr := hc.DesktopGeometry(ctx); gerr == nil {
+						cx -= minX
+						cy -= minY
+					}
+					dev.SetCursorPos(cx, cy)
 				}
-				tray.AttachCursorOverlay(dev, s.cursorOv, minX, minY, monX, monY)
 			}
 		} else if req.ExpectWindow != "" {
 			return errTool(err)
