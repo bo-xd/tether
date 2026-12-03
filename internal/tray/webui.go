@@ -480,11 +480,17 @@ const webUIHTML = `<!DOCTYPE html>
     margin: 0; padding: 24px; font-family: system-ui, -apple-system, sans-serif;
     background: var(--bg); color: var(--text); line-height: 1.5;
   }
-  .wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 18px; }
-  .topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .title-group { display: flex; align-items: center; gap: 10px; }
+  .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 18px; }
+  .topbar {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; margin: -12px -16px 0;
+    background: rgba(15, 17, 23, 0.88); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border); border-radius: 10px;
+  }
+  .title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   h1 { margin: 0; font-size: 20px; font-weight: 600; }
-  h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  h2 { margin: 0 0 12px; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
   .badge {
     font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px;
     border: 1px solid var(--border); background: #12151d;
@@ -494,32 +500,51 @@ const webUIHTML = `<!DOCTYPE html>
   .badge.paused { color: var(--danger); border-color: rgba(239,68,68,.4); }
   .badge.live { color: var(--accent); border-color: rgba(16,185,129,.4); }
   .badge.offline { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .badge.dirty { color: var(--warn); border-color: rgba(245,158,11,.45); display: none; }
+  .badge.dirty.show { display: inline-block; }
   .latency { font-size: 12px; font-family: ui-monospace, monospace; color: var(--muted); }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
-  .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+  .toggles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
   label.toggle {
-    display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+    display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
     background: #12151d; border: 1px solid var(--border); border-radius: 8px; cursor: pointer;
-    user-select: none;
+    user-select: none; transition: border-color .15s, background .15s;
   }
+  label.toggle:hover { border-color: #3b4254; }
+  label.toggle.checked { border-color: rgba(16,185,129,.45); background: rgba(16,185,129,.06); }
+  label.toggle.warn.checked { border-color: rgba(245,158,11,.5); background: rgba(245,158,11,.07); }
+  label.toggle.danger.checked { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.07); }
+  label.toggle input { margin-top: 3px; accent-color: var(--accent); }
+  .toggle-text { display: flex; flex-direction: column; gap: 2px; }
+  .toggle-title { font-size: 13px; font-weight: 600; }
+  .toggle-desc { font-size: 11px; color: var(--muted); line-height: 1.3; }
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
-  textarea, input[type=number] {
+  textarea, input[type=number], input[type=search], select {
     width: 100%; background: #12151d; color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, monospace; font-size: 12px;
   }
   textarea { min-height: 92px; resize: vertical; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .field-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; gap: 8px; }
   .field-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-  .actions { display: flex; gap: 10px; align-items: center; }
+  .field-head .field-label { margin-bottom: 0; }
+  .rule-count { font-size: 11px; font-family: ui-monospace, monospace; color: var(--muted); }
+  .section-hint { font-size: 12px; color: var(--muted); margin: -6px 0 12px; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   button {
     background: var(--accent); color: #052e16; border: 0; border-radius: 8px;
-    padding: 8px 16px; font-weight: 600; cursor: pointer;
+    padding: 8px 16px; font-weight: 600; cursor: pointer; font-size: 13px;
   }
   button.secondary { background: #262b38; color: var(--text); }
   button.pause-btn { background: var(--danger); color: #fff; }
   button.pause-btn.is-paused { background: var(--accent); color: #052e16; }
   .status { font-size: 13px; color: var(--muted); min-height: 20px; }
   .status.err { color: var(--danger); }
+  .audit-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .audit-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .audit-controls input[type=search] { width: 200px; font-family: system-ui, -apple-system, sans-serif; }
+  .audit-controls select { width: auto; font-family: system-ui, -apple-system, sans-serif; }
+  .audit-count { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; }
   .table-wrap { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; font-family: ui-monospace, monospace; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -537,11 +562,12 @@ const webUIHTML = `<!DOCTYPE html>
       <span id="mode_badge" class="badge active">Active</span>
       <span id="sse_status" class="badge offline">Connecting…</span>
       <span id="latency_badge" class="latency">-- ms</span>
+      <span id="dirty_badge" class="badge dirty">Unsaved changes</span>
     </div>
     <div class="actions">
       <button type="button" class="pause-btn" id="btn_pause">Pause</button>
       <button type="button" class="secondary" id="btn_reload">Reload Disk</button>
-      <button type="button" id="btn_save">Save</button>
+      <button type="button" id="btn_save" title="Save (Ctrl+S)">Save</button>
     </div>
   </div>
   <div id="msg" class="status" role="status" aria-live="polite"></div>
@@ -549,25 +575,26 @@ const webUIHTML = `<!DOCTYPE html>
   <section class="card">
     <h2>Permissions &amp; Mode</h2>
     <div class="toggles">
-      <label class="toggle"><input type="checkbox" id="paused"> Paused</label>
-      <label class="toggle"><input type="checkbox" id="read_only"> Read-Only Mode</label>
-      <label class="toggle"><input type="checkbox" id="allow_exec"> Allow Exec</label>
-      <label class="toggle"><input type="checkbox" id="allow_hypr"> Allow Hyprland</label>
-      <label class="toggle"><input type="checkbox" id="allow_uinput"> Allow Input (uinput)</label>
-      <label class="toggle"><input type="checkbox" id="allow_cdp"> Allow Browser (CDP)</label>
-      <label class="toggle"><input type="checkbox" id="allow_screen"> Allow Screen Capture</label>
-      <label class="toggle"><input type="checkbox" id="allow_concurrent"> Allow Concurrent Workers</label>
+      <label class="toggle danger"><input type="checkbox" id="paused"><span class="toggle-text"><span class="toggle-title">Paused</span><span class="toggle-desc">Block all tool actions</span></span></label>
+      <label class="toggle warn"><input type="checkbox" id="read_only"><span class="toggle-text"><span class="toggle-title">Read-Only Mode</span><span class="toggle-desc">Allow inspection, deny writes</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_exec"><span class="toggle-text"><span class="toggle-title">Allow Exec</span><span class="toggle-desc">Shell commands &amp; scripts</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_hypr"><span class="toggle-text"><span class="toggle-title">Allow Hyprland</span><span class="toggle-desc">Windows &amp; workspaces</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_uinput"><span class="toggle-text"><span class="toggle-title">Allow Input (uinput)</span><span class="toggle-desc">Mouse &amp; keyboard events</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_cdp"><span class="toggle-text"><span class="toggle-title">Allow Browser (CDP)</span><span class="toggle-desc">Chrome DevTools control</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_screen"><span class="toggle-text"><span class="toggle-title">Allow Screen Capture</span><span class="toggle-desc">Screenshots &amp; OCR</span></span></label>
+      <label class="toggle"><input type="checkbox" id="allow_concurrent"><span class="toggle-text"><span class="toggle-title">Allow Concurrent Workers</span><span class="toggle-desc">Parallel tool execution</span></span></label>
     </div>
   </section>
 
   <section class="card">
-    <h2>Domain &amp; Pattern Rules (one per line)</h2>
+    <h2>Domain &amp; Pattern Rules</h2>
+    <p class="section-hint">One pattern per line. Supports glob wildcards (<code>*</code>).</p>
     <div class="grid2">
-      <div><label class="field-label" for="exec_deny_patterns">Exec Deny Patterns</label><textarea id="exec_deny_patterns"></textarea></div>
-      <div><label class="field-label" for="path_deny_patterns">Path Deny Patterns</label><textarea id="path_deny_patterns"></textarea></div>
-      <div><label class="field-label" for="window_deny_patterns">Window Deny Patterns</label><textarea id="window_deny_patterns"></textarea></div>
-      <div><label class="field-label" for="cdp_deny_patterns">CDP Deny Patterns</label><textarea id="cdp_deny_patterns"></textarea></div>
-      <div><label class="field-label" for="cdp_allow_domains">CDP Allow Domains (empty = allow all)</label><textarea id="cdp_allow_domains"></textarea></div>
+      <div><div class="field-head"><label class="field-label" for="exec_deny_patterns">Exec Deny Patterns</label><span class="rule-count" data-count-for="exec_deny_patterns">0 rules</span></div><textarea id="exec_deny_patterns"></textarea></div>
+      <div><div class="field-head"><label class="field-label" for="path_deny_patterns">Path Deny Patterns</label><span class="rule-count" data-count-for="path_deny_patterns">0 rules</span></div><textarea id="path_deny_patterns"></textarea></div>
+      <div><div class="field-head"><label class="field-label" for="window_deny_patterns">Window Deny Patterns</label><span class="rule-count" data-count-for="window_deny_patterns">0 rules</span></div><textarea id="window_deny_patterns"></textarea></div>
+      <div><div class="field-head"><label class="field-label" for="cdp_deny_patterns">CDP Deny Patterns</label><span class="rule-count" data-count-for="cdp_deny_patterns">0 rules</span></div><textarea id="cdp_deny_patterns"></textarea></div>
+      <div><div class="field-head"><label class="field-label" for="cdp_allow_domains">CDP Allow Domains (empty = allow all)</label><span class="rule-count" data-count-for="cdp_allow_domains">0 rules</span></div><textarea id="cdp_allow_domains"></textarea></div>
     </div>
   </section>
 
@@ -582,9 +609,20 @@ const webUIHTML = `<!DOCTYPE html>
   </section>
 
   <section class="card">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-      <h2 style="margin:0">Recent Audit Log</h2>
-      <button type="button" class="secondary" id="btn_refresh_audit">Refresh</button>
+    <div class="audit-head">
+      <div style="display:flex;align-items:center;gap:10px">
+        <h2 style="margin:0">Recent Audit Log</h2>
+        <span id="audit_count" class="audit-count"></span>
+      </div>
+      <div class="audit-controls">
+        <input type="search" id="audit_search" placeholder="Filter tool, action, reason…" aria-label="Filter audit log">
+        <select id="audit_decision" aria-label="Filter by decision">
+          <option value="all">All decisions</option>
+          <option value="allow">ALLOW only</option>
+          <option value="deny">DENY only</option>
+        </select>
+        <button type="button" class="secondary" id="btn_refresh_audit">Refresh</button>
+      </div>
     </div>
     <div class="table-wrap">
       <table>
@@ -607,8 +645,58 @@ if (tok) {
   try { tok = sessionStorage.getItem('tether_token') || ''; } catch (_) {}
 }
 const hdrs = {'X-Session-Token': tok, 'Content-Type': 'application/json'};
+const toggleIds = ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen','allow_concurrent'];
+const patternIds = ['exec_deny_patterns','path_deny_patterns','window_deny_patterns','cdp_deny_patterns','cdp_allow_domains'];
 const lines = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
 const setLines = (id, arr) => { document.getElementById(id).value = (arr || []).join('\n'); };
+let savedSnapshot = '';
+let auditEntries = [];
+
+function currentFormPayload() {
+  return {
+    paused: document.getElementById('paused').checked,
+    read_only: document.getElementById('read_only').checked,
+    allow_exec: document.getElementById('allow_exec').checked,
+    allow_hypr: document.getElementById('allow_hypr').checked,
+    allow_uinput: document.getElementById('allow_uinput').checked,
+    allow_cdp: document.getElementById('allow_cdp').checked,
+    allow_screen: document.getElementById('allow_screen').checked,
+    allow_concurrent: document.getElementById('allow_concurrent').checked,
+    exec_deny_patterns: lines('exec_deny_patterns'),
+    path_deny_patterns: lines('path_deny_patterns'),
+    window_deny_patterns: lines('window_deny_patterns'),
+    cdp_deny_patterns: lines('cdp_deny_patterns'),
+    cdp_allow_domains: lines('cdp_allow_domains'),
+    max_output_bytes: parseInt(document.getElementById('max_output_bytes').value, 10) || 4096,
+    max_output_lines: parseInt(document.getElementById('max_output_lines').value, 10) || 100,
+    input_speed: parseFloat(document.getElementById('input_speed').value) || 1.0,
+    audit_capacity: parseInt(document.getElementById('audit_capacity').value, 10) || 100
+  };
+}
+
+function updateToggleStyles() {
+  toggleIds.forEach(id => {
+    const cb = document.getElementById(id);
+    if (cb && cb.parentElement) {
+      cb.parentElement.classList.toggle('checked', cb.checked);
+    }
+  });
+}
+
+function updateRuleCounts() {
+  patternIds.forEach(id => {
+    const el = document.querySelector('[data-count-for="' + id + '"]');
+    if (!el) return;
+    const n = lines(id).length;
+    el.textContent = n + (n === 1 ? ' rule' : ' rules');
+  });
+}
+
+function updateDirtyState() {
+  const dirty = savedSnapshot !== '' && JSON.stringify(currentFormPayload()) !== savedSnapshot;
+  const badge = document.getElementById('dirty_badge');
+  if (badge) badge.classList.toggle('show', dirty);
+}
 
 function setStatus(text, isErr) {
   const el = document.getElementById('msg');
@@ -643,19 +731,19 @@ function setSSEStatus(text, live) {
 }
 
 function applyCfg(c) {
-  ['paused','read_only','allow_exec','allow_hypr','allow_uinput','allow_cdp','allow_screen','allow_concurrent'].forEach(k => {
+  toggleIds.forEach(k => {
     document.getElementById(k).checked = !!c[k];
   });
   updateBadge(!!c.paused, !!c.read_only);
-  setLines('exec_deny_patterns', c.exec_deny_patterns);
-  setLines('path_deny_patterns', c.path_deny_patterns);
-  setLines('window_deny_patterns', c.window_deny_patterns);
-  setLines('cdp_deny_patterns', c.cdp_deny_patterns);
-  setLines('cdp_allow_domains', c.cdp_allow_domains);
+  patternIds.forEach(k => setLines(k, c[k]));
   document.getElementById('max_output_bytes').value = c.max_output_bytes || 4096;
   document.getElementById('max_output_lines').value = c.max_output_lines || 100;
   document.getElementById('input_speed').value = c.input_speed || 1.0;
   document.getElementById('audit_capacity').value = c.audit_capacity || 100;
+  updateToggleStyles();
+  updateRuleCounts();
+  savedSnapshot = JSON.stringify(currentFormPayload());
+  updateDirtyState();
 }
 
 async function readErr(r, fallback) {
@@ -689,32 +777,20 @@ async function togglePause() {
 }
 
 async function saveCfg() {
-  const body = {
-    paused: document.getElementById('paused').checked,
-    read_only: document.getElementById('read_only').checked,
-    allow_exec: document.getElementById('allow_exec').checked,
-    allow_hypr: document.getElementById('allow_hypr').checked,
-    allow_uinput: document.getElementById('allow_uinput').checked,
-    allow_cdp: document.getElementById('allow_cdp').checked,
-    allow_screen: document.getElementById('allow_screen').checked,
-    allow_concurrent: document.getElementById('allow_concurrent').checked,
-    exec_deny_patterns: lines('exec_deny_patterns'),
-    path_deny_patterns: lines('path_deny_patterns'),
-    window_deny_patterns: lines('window_deny_patterns'),
-    cdp_deny_patterns: lines('cdp_deny_patterns'),
-    cdp_allow_domains: lines('cdp_allow_domains'),
-    max_output_bytes: parseInt(document.getElementById('max_output_bytes').value, 10) || 4096,
-    max_output_lines: parseInt(document.getElementById('max_output_lines').value, 10) || 100,
-    input_speed: parseFloat(document.getElementById('input_speed').value) || 1.0,
-    audit_capacity: parseInt(document.getElementById('audit_capacity').value, 10) || 100
-  };
+  const t0 = performance.now();
+  const body = currentFormPayload();
   const r = await fetch('/api/config', {method: 'POST', headers: hdrs, body: JSON.stringify(body)});
+  setLatency(performance.now() - t0);
   if (r.ok) { applyCfg(await r.json()); setStatus('Saved.', false); }
   else setStatus(await readErr(r, 'Save failed'), true);
 }
 
 async function reloadCfg() {
+  const dirty = savedSnapshot !== '' && JSON.stringify(currentFormPayload()) !== savedSnapshot;
+  if (dirty && !confirm('Discard unsaved changes and reload from disk?')) return;
+  const t0 = performance.now();
   const r = await fetch('/api/reload', {method: 'POST', headers: hdrs});
+  setLatency(performance.now() - t0);
   if (r.ok) { applyCfg(await r.json()); setStatus('Reloaded from disk.', false); }
   else setStatus(await readErr(r, 'Reload failed'), true);
 }
@@ -735,16 +811,46 @@ function buildAuditRow(e) {
   return tr;
 }
 
-function prependAuditRow(e) {
+function renderAudit() {
+  const q = (document.getElementById('audit_search').value || '').trim().toLowerCase();
+  const dec = document.getElementById('audit_decision').value;
+  const filtered = auditEntries.filter(e => {
+    if (dec === 'allow' && !e.allowed) return false;
+    if (dec === 'deny' && e.allowed) return false;
+    if (!q) return true;
+    return [e.tool, e.action, e.reason].some(v => (v || '').toLowerCase().includes(q));
+  });
+
+  const countEl = document.getElementById('audit_count');
+  if (countEl) {
+    countEl.textContent = auditEntries.length === 0 ? '' :
+      (filtered.length === auditEntries.length ? auditEntries.length + ' events' : filtered.length + ' / ' + auditEntries.length);
+  }
+
   const tb = document.getElementById('audit_body');
-  if (tb.firstElementChild && tb.firstElementChild.querySelector('.empty')) {
-    tb.replaceChildren();
+  tb.replaceChildren();
+  if (filtered.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.className = 'empty';
+    td.textContent = auditEntries.length === 0 ? 'No audit events recorded yet.' : 'No audit events match the current filter.';
+    tr.appendChild(td);
+    tb.appendChild(tr);
+    return;
   }
-  tb.insertBefore(buildAuditRow(e), tb.firstChild);
+  for (const e of filtered) {
+    tb.appendChild(buildAuditRow(e));
+  }
+}
+
+function prependAuditRow(e) {
+  auditEntries.unshift(e);
   const cap = parseInt(document.getElementById('audit_capacity').value, 10) || 100;
-  while (tb.children.length > cap) {
-    tb.removeChild(tb.lastElementChild);
+  if (auditEntries.length > cap) {
+    auditEntries.length = cap;
   }
+  renderAudit();
 }
 
 async function loadAudit() {
@@ -752,22 +858,8 @@ async function loadAudit() {
   const r = await fetch('/api/audit', {headers: hdrs});
   setLatency(performance.now() - t0);
   if (!r.ok) return;
-  const rows = (await r.json()).slice().reverse();
-  const tb = document.getElementById('audit_body');
-  tb.replaceChildren();
-  if (rows.length === 0) {
-    const tr = document.createElement('tr');
-    const td = document.createElement('td');
-    td.colSpan = 5;
-    td.className = 'empty';
-    td.textContent = 'No audit events recorded yet.';
-    tr.appendChild(td);
-    tb.appendChild(tr);
-    return;
-  }
-  for (const e of rows) {
-    tb.appendChild(buildAuditRow(e));
-  }
+  auditEntries = (await r.json()).slice().reverse();
+  renderAudit();
 }
 
 function connectEvents() {
@@ -790,8 +882,27 @@ document.getElementById('btn_pause').addEventListener('click', togglePause);
 document.getElementById('btn_save').addEventListener('click', saveCfg);
 document.getElementById('btn_reload').addEventListener('click', reloadCfg);
 document.getElementById('btn_refresh_audit').addEventListener('click', loadAudit);
+document.getElementById('audit_search').addEventListener('input', renderAudit);
+document.getElementById('audit_decision').addEventListener('change', renderAudit);
 document.getElementById('paused').addEventListener('change', () => updateBadge(document.getElementById('paused').checked, document.getElementById('read_only').checked));
 document.getElementById('read_only').addEventListener('change', () => updateBadge(document.getElementById('paused').checked, document.getElementById('read_only').checked));
+toggleIds.forEach(id => document.getElementById(id).addEventListener('change', () => { updateToggleStyles(); updateDirtyState(); }));
+patternIds.forEach(id => document.getElementById(id).addEventListener('input', () => { updateRuleCounts(); updateDirtyState(); }));
+['max_output_bytes','max_output_lines','input_speed','audit_capacity'].forEach(id => {
+  document.getElementById(id).addEventListener('input', updateDirtyState);
+});
+document.addEventListener('keydown', ev => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    ev.preventDefault();
+    saveCfg();
+  }
+});
+window.addEventListener('beforeunload', ev => {
+  if (savedSnapshot !== '' && JSON.stringify(currentFormPayload()) !== savedSnapshot) {
+    ev.preventDefault();
+    ev.returnValue = '';
+  }
+});
 
 loadCfg();
 loadAudit();

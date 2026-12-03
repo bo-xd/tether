@@ -794,7 +794,7 @@ func TestWebUISSEAndPause(t *testing.T) {
 	_, _ = htmlBuf.ReadFrom(idxResp.Body)
 	_ = idxResp.Body.Close()
 	html := htmlBuf.String()
-	for _, needle := range []string{"EventSource", "/api/events", "btn_pause", "/api/pause", "latency_badge"} {
+	for _, needle := range []string{"EventSource", "/api/events", "btn_pause", "/api/pause", "latency_badge", "dirty_badge", "audit_search", "audit_decision", "audit_count"} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("expected WebUI HTML to contain %q", needle)
 		}
